@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::ffi::{c_char, c_void};
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Vec3 {
-    pub x: f32,
-    pub y: f32,
-    pub z: f32,
-}
-#[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct State {
     pub size: u32,
@@ -15,20 +8,12 @@ pub struct State {
     pub flags: u32,
     pub reserved: u32,
     pub timestamp_ns: u64,
-    pub source: Vec3,
-    pub listener: Vec3,
-    pub camera: Vec3,
-    pub camera_right: Vec3,
-    pub receiver_volume: f32,
-    pub radio_volume: f32,
 }
 pub const VALID: u32 = 1;
 pub const SELECTED: u32 = 2;
 pub const POWERED: u32 = 4;
 pub const PAUSED: u32 = 8;
 pub const INTERIOR: u32 = 16;
-pub const DIALOGUE: u32 = 128;
-pub const CINEMATIC: u32 = 256;
 pub const FOCUSED: u32 = 512;
 pub const WHEEL: u32 = 1024;
 // The whole vehicle receiver, including neighbouring stations.
@@ -42,10 +27,8 @@ impl State {
     pub fn new() -> Self {
         Self {
             size: size_of::<Self>() as u32,
-            abi: 2,
+            abi: 3,
             timestamp_ns: now(),
-            receiver_volume: 1.,
-            radio_volume: 1.,
             ..Self::default()
         }
     }
@@ -71,7 +54,7 @@ impl Default for Info {
     fn default() -> Self {
         Self {
             size: size_of::<Self>() as u32,
-            abi: 2,
+            abi: 3,
             title: [0; 512],
             artist: [0; 512],
             status: [0; 256],

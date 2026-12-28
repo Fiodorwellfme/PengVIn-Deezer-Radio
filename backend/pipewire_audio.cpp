@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pipewire_audio.h"
 #include "queue.h"
-#include "SpatialProcessor.h"
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
@@ -184,16 +183,13 @@ struct PipeWireAudio::Impl {
     std::set<uint32_t> evicted;
     Queue<MixState,128> states;
     MixState current;
-    deezer_radio::SpatialProcessor dsp;
-    std::array<short,8192*2> input{}, processed{};
-    std::array<float,8192*2> samples{};
     std::atomic<uint64_t> captured{}, rendered{}, underruns{}, overruns{};
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
     std::atomic<bool> routeReady{false};
     std::atomic<bool> streamError{false};
     std::atomic<bool> hardMute{true};
     const std::atomic<bool> *emergencyMute{}, *hostPaused{};
-    explicit Impl(const AudioConfig& c, sr_output out, const std::atomic<bool> *mute, const std::atomic<bool> *paused) : config(c), output(out), dsp(c.spatial, rate), emergencyMute(mute), hostPaused(paused) {
+    explicit Impl(const AudioConfig& c, sr_output out, const std::atomic<bool> *mute, const std::atomic<bool> *paused) : config(c), output(out), emergencyMute(mute), hostPaused(paused) {
         static std::once_flag init;
         std::call_once(init, [] { pw_init(nullptr, nullptr); });
         static std::atomic<uint32_t> instance{};
@@ -404,19 +400,13 @@ struct PipeWireAudio::Impl {
             !routeReady.load(std::memory_order_relaxed) || now<current.time || now-current.time>current.lifetime;
         if (mute) {
             output.flush(output.context);
-            dsp=deezer_radio::SpatialProcessor(config.spatial,rate);
             return;
         }
-        // Capture and the host stream both use 48 kHz. PipeWire performs device
-        // conversion; no second desktop playback stream or clock is needed.
+        // The title mixes vehicle gain, spatialization and effects after this input.
         for (uint32_t offset=0; offset<frames;) {
             const auto count=std::min<uint32_t>(8192,frames-offset);
-            std::memcpy(input.data(),source+offset*4,count*4);
-            dsp.setRadioVolume(current.volume);
-            if (!dsp.render(input.data(),processed.data(),count,current.gain,current.mode))
-                std::fill_n(processed.data(),count*2,short{});
-            for (uint32_t i=0;i<count*2;++i) samples[i]=processed[i]/32768.f;
-            const auto written=std::min<size_t>(count*2,output.write(output.context,samples.data(),count*2));
+            const auto* samples=reinterpret_cast<const int16_t*>(source+offset*4);
+            const auto written=std::min<size_t>(count*2,output.write(output.context,samples,count*2));
             rendered.fetch_add(written/2,std::memory_order_relaxed);
             overruns.fetch_add(count-written/2,std::memory_order_relaxed);
             offset+=count;

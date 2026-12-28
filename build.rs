@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 fn main() {
-    for path in ["backend", "include", "shared", "logo.png"] {
+    for path in ["backend", "include", "logo.png"] {
         println!("cargo:rerun-if-changed={path}");
     }
     let mut build = cc::Build::new();
@@ -10,7 +10,6 @@ fn main() {
         .pic(true)
         .include("backend")
         .include("include")
-        .include("shared")
         .flag("-fvisibility=hidden")
         .flag("-pthread")
         .warnings_into_errors(true)

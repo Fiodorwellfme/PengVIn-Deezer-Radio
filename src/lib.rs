@@ -17,7 +17,7 @@ mod wheel;
 use backend::*;
 use pengvin_mod::{
     Host, Install,
-    session::{AudioV25, HostExt, InputExt, Listeners, NativesExt, Session, Streams},
+    session::{HostExt, InputExt, Listeners, NativesExt, Session},
 };
 use std::{
     ffi::{CStr, CString, c_char},
@@ -48,8 +48,6 @@ pub struct Services {
     input: InputExt,
     resolve: unsafe extern "C" fn(*const u8, usize) -> u64,
     invoke: unsafe extern "C" fn(u64, *const u64, usize, *mut u64) -> bool,
-    streams: Streams,
-    audio: AudioV25,
     data: CString,
 }
 static SERVICES: OnceLock<Services> = OnceLock::new();
@@ -61,7 +59,6 @@ struct Controller {
     title: title::Title,
     runtime: usize,
     stopped: bool,
-    audio: Option<Box<audio::Audio>>,
     monitor: Option<Monitor>,
     status: [u8; 256],
 }
@@ -70,13 +67,13 @@ impl Controller {
         s.host.log(message);
         self.stopped = true;
         title::HOOK_GATE.store(0, Ordering::Release);
+        audio::select(0, 0);
         self.monitor.take();
         reset_input();
         if self.runtime != 0 {
             unsafe { deezer_radio_destroy(self.runtime as *mut _) };
             self.runtime = 0;
         }
-        self.audio.take();
         self.title.restore(s);
     }
 }
@@ -132,7 +129,7 @@ impl Drop for Monitor {
     }
 }
 // Validate prefix sizes using raw pointers before forming references to extensions.
-const SESSION_NEEDED: usize = offset_of!(Session, audio_v25) + size_of::<AudioV25>();
+const SESSION_NEEDED: usize = offset_of!(Session, host_ext) + size_of::<HostExt>();
 const LISTENERS_NEEDED: usize =
     offset_of!(Listeners, overlay) + size_of::<Option<extern "C" fn(&pengvin_mod::hud::Overlay)>>();
 unsafe fn tables(session: *const Session, listeners: *mut Listeners) -> bool {
@@ -177,8 +174,6 @@ unsafe fn initialize(
                 }
                 CStr::from_ptr(data).to_owned()
             },
-            streams: ptr::addr_of!((*session).streams).read(),
-            audio: ptr::addr_of!((*session).audio_v25).read(),
         }
     };
     let Some(title) = title::Title::validate(&s) else {
@@ -199,7 +194,6 @@ unsafe fn initialize(
         title,
         runtime: 0,
         stopped: false,
-        audio: None,
         monitor: None,
         status: [0; 256],
     });
@@ -259,6 +253,7 @@ fn run_tick(player: bool) {
         return;
     }
     if !player || s.natives.script_thread() == 0 {
+        audio::select(0, 0);
         metadata::publish(None, 0);
         wheel::publish(c.runtime as *mut _, None, 0);
         if c.runtime != 0 {
@@ -279,7 +274,10 @@ fn run_tick(player: bool) {
         });
     }
     match c.title.register(s) {
-        Ok(false) => return,
+        Ok(false) => {
+            audio::select(0, 0);
+            return;
+        }
         Err(error) => {
             if let Some(report) = c.title.report.take() {
                 for line in report.lines() {
@@ -294,12 +292,7 @@ fn run_tick(player: bool) {
     let state = c.title.sample(s).unwrap_or_else(State::new);
     if c.runtime == 0 && state.flags & VALID != 0 {
         desktop::handoff();
-        let Some(audio) = audio::Audio::open(s) else {
-            c.disable(s, "Deezer Radio: PengVIn audio stream unavailable");
-            return;
-        };
-        let output = audio.output();
-        c.audio = Some(audio);
+        let output = audio::output();
         let mut error = [0i8; 256];
         c.runtime =
             unsafe { deezer_radio_create(s.data.as_ptr(), &output, error.as_mut_ptr(), 256) }
@@ -328,6 +321,7 @@ fn run_tick(player: bool) {
     unsafe {
         let runtime = c.runtime as *mut _;
         let published = deezer_radio_publish(runtime, &state) == 0;
+        audio::select(c.title.station, if published { state.flags } else { 0 });
         let mut info = Info::default();
         let info = (deezer_radio_info(runtime, &mut info) == 0).then_some(info);
         const REQUIRED: u32 = VALID | SELECTED | POWERED | FOCUSED | WHEEL;
@@ -366,6 +360,7 @@ extern "C" fn shutdown() {
         title::HOOK_GATE.store(0, Ordering::Release);
         reset_input();
         *INPUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        audio::select(0, 0);
         if let Some(mut c) = controller {
             c.monitor.take();
 

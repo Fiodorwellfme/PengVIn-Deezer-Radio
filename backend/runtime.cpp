@@ -223,10 +223,7 @@ SR_EXPORT void deezer_radio_set_pause(sr_runtime *runtime,int32_t paused) {
 }
 SR_EXPORT int32_t deezer_radio_publish(sr_runtime *runtime,const sr_state *state) {
     if (!runtime || !state || state->size<sizeof(sr_state) || state->abi!=SR_ABI) return -1;
-    auto finite=[](sr_vec3 p) { return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z); };
-    if (!finite(state->source)||!finite(state->listener)||!finite(state->camera)||!finite(state->camera_right)||
-        !std::isfinite(state->receiver_volume)||state->receiver_volume<0||state->receiver_volume>1.334f || !std::isfinite(state->radio_volume)||state->radio_volume<0||state->radio_volume>1) return -1;
-    const bool mute=!(state->flags&SR_VALID) || !(state->flags&SR_POWERED) || (state->flags&SR_PAUSED) || state->radio_volume==0;
+    const bool mute=!(state->flags&SR_VALID) || !(state->flags&SR_POWERED) || (state->flags&SR_PAUSED);
     if (mute && !runtime->emergencyMute.exchange(true)) runtime->output.flush(runtime->output.context);
 
     if (!runtime->states.push(*state)) return -2;

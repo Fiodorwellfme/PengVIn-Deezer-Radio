@@ -5,20 +5,9 @@
 #include <atomic>
 #include <string>
 #include <filesystem>
-#include "SpatialParameters.h"
 namespace radio {
 struct AudioConfig {
-    deezer_radio::SpatialParameters spatial;
     std::filesystem::path dataDir;
-    // Only the game's slider controls cabin/headphone gain. Keep the relative
-    // exterior attenuation, without the former private radio-volume multiplier.
-    AudioConfig() {
-        spatial.interior=1.f; spatial.exterior=.55f/.65f;
-        // A normalized -15 LUFS stream lands near the measured -22 LUFS
-        // cabin reference at Medium. The vehicle and game sliders still
-        // apply independently. Never chase changes within a song.
-        spatial.sourceGain=0.44668359f; // -7 dB
-    }
 };
 struct AudioStats {
     uint64_t captured{}, rendered{}, underruns{}, overruns{};

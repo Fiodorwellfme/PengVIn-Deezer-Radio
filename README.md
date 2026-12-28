@@ -90,7 +90,9 @@ The favorites control recognizes the player bar in all 36 tested Deezer locales.
 
 At startup the mod pauses existing playback or opens the installed Deezer Flatpak. If the running player is missing from a working accessibility bus, the mod requests a graceful quit through MPRIS and relaunches Deezer once with app-specific accessibility flags. It leaves an accessible player running and never force-closes the app. Selecting Deezer Radio with the vehicle radio on starts playback.
 
-With Deezer volume normalization enabled, a fixed −7 dB adjustment brings a nominal −15 LUFS stream close to the measured native Medium level. Low and High apply the vehicle receiver’s −5 dB and +2.5 dB steps. The mod preserves changes in dynamics within a track and leaves Deezer’s normalization preference alone.
+PipeWire supplies stereo audio to the game's radio mixer at 48 kHz. The game applies its own vehicle effects and audio settings. Radio Volume controls Low, Medium and High through the same receiver as the built-in stations. Deezer’s normalization preference stays unchanged.
+
+The mixer hook targets title 1.0.2.1. It uses the slot assigned to Deezer for the current mix, without loading a built-in track or opening a separate playback device. If the mixer layout cannot be verified, the mod does not write to it.
 
 | Input | Action |
 | --- | --- |

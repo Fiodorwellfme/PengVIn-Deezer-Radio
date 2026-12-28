@@ -14,7 +14,7 @@ const STOCK_UNLOCKED: usize = 22;
 /// manager+0x40..manager+0x840 holds at most 256 station pointers.
 pub(crate) const TABLE_CAPACITY: usize = 256;
 const MANAGER: usize = 0xab5cdf8;
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 9] = [
     "AUDIO::GET_NUM_UNLOCKED_RADIO_STATIONS",
     "AUDIO::GET_PLAYER_RADIO_STATION_INDEX",
     "AUDIO::GET_RADIO_STATION_NAME",
@@ -23,14 +23,10 @@ const NAMES: [&str; 12] = [
     "PED::IS_PED_SITTING_IN_ANY_VEHICLE",
     "PED::GET_VEHICLE_PED_IS_USING",
     "ENTITY::DOES_ENTITY_EXIST",
-    "ENTITY::GET_ENTITY_COORDS",
-    "AUDIO::DOES_PLAYER_VEH_HAVE_RADIO",
     "PED::IS_PED_ON_FOOT",
-    "AUDIO::_IS_ANY_SPEECH_OR_CONVERSATION_PLAYING",
 ];
 pub struct Title {
-    natives: [u64; 12],
-    cinematic: u64,
+    natives: [u64; 9],
     /// VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING, or 0: then leaving a car always stops the station.
     engine: u64,
     exit: crate::exit::Exit,
@@ -110,35 +106,6 @@ impl Services {
         self.call(0x4b40, &[(self.host.base + 0xaad44e0) as u64])?;
         Some(RadioLock(self))
     }
-    // Stock radio calls 0x53a58c0 with category 1 (0x317c8e and 0x50e59b8).
-    // Its settings callback at 0x57f9a20 publishes the 0..10 radio and master
-    // sliders here. Mirror the native category * 0.01 * master calculation;
-    // these cached values already reflect applied game settings.
-    pub fn radio_volume(&self) -> Option<f32> {
-        let radio = self.u32(self.host.base + 0x9f15e98)?;
-        let master = self.u32(self.host.base + 0x9f15eac)?;
-        if radio > 10 || master > 10 {
-            return None;
-        }
-        Some((radio as f32 * 0.01) * master as f32)
-    }
-    /// Vehicle radio loudness mapped to the radio-volume wheel's dB convention.
-    /// An unset 0 is neutral (Medium); Low is -5 dB and Loud is +2.5 dB.
-    pub fn vehicle_radio_gain(&self, vehicle: [u64; 2]) -> Option<f32> {
-        let value = f32::from_bits(self.native(0x93d7_d93c_9651_8e53, &vehicle)?[0] as u32);
-        Self::receiver_gain(value)
-    }
-
-    pub(crate) fn receiver_gain(value: f32) -> Option<f32> {
-        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
-            return None;
-        }
-        if value == 0.0 {
-            return Some(1.0);
-        }
-        let db = 10.0 * (value.clamp(0.25, 1.0) - 0.75);
-        Some(10.0f32.powf(db / 20.0))
-    }
     // Guarded reads only: also used by the pause monitor when script ticks stop.
     pub fn paused(&self) -> Option<bool> {
         let manager = self.ptr(self.host.base + 0x999abd8)?;
@@ -188,28 +155,24 @@ impl Drop for RadioLock<'_> {
 }
 // Every private function and field contract is checked before staging changes.
 pub const SIGNATURES: &[(usize, &[u8])] = &[
-    // Native radio category, applied slider storage and scaling.
+    // Mixer tick, station slot, RadioDSP ID, group planes and input accounting.
     (
-        0x53a58c0,
+        0x6d8ee3,
         &[
-            0x89, 0xc8, 0x48, 0x8d, 0x15, 0xcb, 0x05, 0xb7, 0x04, 0x8b, 0x04, 0x82, 0xc4, 0xe1,
-            0xfa, 0x2a, 0xc0, 0xc5, 0xfa, 0x59, 0x05, 0x07, 0x61, 0xdb, 0x00, 0x8b, 0x05, 0xcd,
-            0x05, 0xb7, 0x04, 0xc4, 0xe1, 0xf2, 0x2a, 0xc8, 0xc5, 0xfa, 0x59, 0xc1, 0xc3,
+            0x48, 0x8d, 0x8e, 0x60, 0x16, 0, 0, 0x48, 0x89, 0x4c, 0x24, 0x28,
         ],
     ),
-    (0x615b9e0, &[0x0b, 0xd7, 0x23, 0x3c]),
+    (0xa32755, &[0x89, 0x91, 0x1c, 0x06, 0, 0]),
+    (0x25a8420, &[0x66, 0x43, 0x89, 0x84, 0x67, 0xd8, 0xbe, 0, 0]),
     (
-        0x57f9a25,
+        0x4e59a48,
         &[
-            0x8b, 0x42, 0x34, 0x48, 0x89, 0xd6, 0x89, 0x05, 0x63, 0xc4, 0x71, 0x04, 0xc4, 0xe3,
-            0x79, 0x04, 0x42, 0x38, 0x27, 0xc5, 0xf8, 0x11, 0x05, 0x58, 0xc4, 0x71, 0x04, 0x8b,
-            0x42, 0x30, 0x89, 0x05, 0x63, 0xc4, 0x71, 0x04,
+            0x48, 0x8b, 0x94, 0xce, 0x70, 0x06, 0, 0, 0x48, 0x89, 0x54, 0xcc, 0x20, 0x0f, 0xb7,
+            0x94, 0x4e, 0x28, 0x06, 0, 0,
         ],
     ),
-    (
-        0x317c8e,
-        &[0xb9, 0x01, 0x00, 0x00, 0x00, 0xe8, 0x28, 0xdc, 0x08, 0x05],
-    ),
+    (0x4dcc9b1, &[0x41, 0xff, 0x86, 0xdc, 0x07, 0, 0]),
+    (0x4e4c937, &[0xc7, 0x86, 0xdc, 0x07, 0, 0, 0, 0, 0, 0]),
     (
         0x4c08390,
         &[
@@ -293,13 +256,6 @@ pub const SIGNATURES: &[(usize, &[u8])] = &[
         ],
     ),
     (
-        0x520bd90,
-        &[
-            0xc5, 0xf9, 0x6f, 0x15, 0xd8, 0x11, 0xe2, 0x04, 0xc5, 0xfc, 0x10, 0x05, 0xb0, 0x11,
-            0xe2, 0x04, 0xc5, 0xfc, 0x10, 0x1d, 0x98, 0x11, 0xe2, 0x04,
-        ],
-    ),
-    (
         0x6e640,
         &[0x56, 0x66, 0x85, 0xd2, 0x74, 0x57, 0x0f, 0xb7, 0xd2],
     ),
@@ -348,23 +304,13 @@ impl Title {
         {
             return None;
         }
-        let mut natives = [0; 12];
+        let mut natives = [0; 9];
         for (slot, name) in natives.iter_mut().zip(NAMES) {
             *slot = unsafe { (s.resolve)(name.as_ptr(), name.len()) };
             if *slot == 0 || !s.natives.exists(*slot) {
                 s.host.log(&format!("Deezer Radio: missing native {name}"));
                 return None;
             }
-        }
-        let name = "CAMERA::IS_CINEMATIC_CAM_RENDERING";
-        let cinematic = unsafe { (s.resolve)(name.as_ptr(), name.len()) };
-        if cinematic == 0 || !s.natives.exists(cinematic) {
-            return None;
-        }
-        if !s.natives.exists(0x93d7_d93c_9651_8e53) {
-            s.host
-                .log("Deezer Radio: missing vehicle radio loudness native");
-            return None;
         }
         let name = "VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING";
         let mut engine = unsafe { (s.resolve)(name.as_ptr(), name.len()) };
@@ -379,7 +325,6 @@ impl Title {
         }
         Some(Self {
             natives,
-            cinematic,
             engine,
             exit: crate::exit::Exit::default(),
             vehicle: crate::receiver::Vehicle::default(),
@@ -645,19 +590,9 @@ impl Title {
         }
         Some(signals)
     }
-    fn coords(&self, s: &Services, entity: [u64; 2]) -> Option<Vec3> {
-        let v = self.n(s, 8, &[entity[0], entity[1], 1])?;
-        // Native Vector is packed f32 x,y,z,padding in the 4-cell result buffer.
-        Some(Vec3 {
-            x: f32::from_bits(v[0] as u32),
-            y: f32::from_bits((v[0] >> 32) as u32),
-            z: f32::from_bits(v[1] as u32),
-        })
-    }
     pub fn sample(&mut self, s: &Services) -> Option<State> {
         let mut out = State::new();
         let paused = s.paused()?;
-        out.radio_volume = s.radio_volume()?;
         out.flags =
             VALID | if paused { PAUSED } else { 0 } | if s.input.in_view() { FOCUSED } else { 0 };
         let p = self.n(s, 4, &[])?;
@@ -714,59 +649,21 @@ impl Title {
             .apply(&mut out, seated, vehicle_ours, vehicle_powered);
         // A car left with its engine running (double-tap exit) keeps playing our station, as the
         // title's own stations do: the car is the source, heard from outside.
-        let mut car = None;
         if seated {
             self.exit.seated(seated_vehicle, vehicle_powered);
         } else if let Some(vehicle) = self.exit.candidate().filter(|_| self.engine != 0) {
             let signals = self.left_signals(s, vehicle);
-            let on_foot = self.n(s, 10, &ped)?[0] & 255 != 0;
+            let on_foot = self.n(s, 8, &ped)?[0] & 255 != 0;
             let step = self.exit.left(signals, on_foot);
             if let Some(line) = step.log {
                 s.host.log(&format!("Deezer Radio: {line}"));
             }
             if step.play {
-                car = self.coords(s, vehicle);
-                out.receiver_volume = s.vehicle_radio_gain(vehicle)?;
+                out.flags = (out.flags | SELECTED | POWERED) & !INTERIOR;
             }
         }
         if s.call(0x12ac20, &[])? & 255 != 0 {
             out.flags |= WHEEL
-        }
-        // A running car remains the source after exit; on foot its receiver is heard through
-        // the exterior spatial path.
-        if let Some(position) = car {
-            out.listener = self.coords(s, ped)?;
-            #[repr(C, align(16))]
-            struct Camera([f32; 16]);
-            let mut camera = Camera([0.; 16]);
-            {
-                let _lock = s.lock()?;
-                s.call(0x520bd90, &[camera.0.as_mut_ptr() as u64])?;
-            }
-            out.camera = Vec3 {
-                x: camera.0[12],
-                y: camera.0[13],
-                z: camera.0[14],
-            };
-            out.camera_right = Vec3 {
-                x: camera.0[0],
-                y: camera.0[1],
-                z: camera.0[2],
-            };
-
-            out.flags = (out.flags | SELECTED | POWERED) & !INTERIOR;
-            out.source = position;
-        }
-        if seated && vehicle_powered {
-            out.receiver_volume = s.vehicle_radio_gain(seated_vehicle?)?;
-        }
-        if out.flags & POWERED != 0 {
-            if self.n(s, 11, &[])?[0] & 255 != 0 {
-                out.flags |= DIALOGUE;
-            }
-            if s.native(self.cinematic, &[])?[0] & 255 != 0 {
-                out.flags |= CINEMATIC;
-            }
         }
         Some(out)
     }

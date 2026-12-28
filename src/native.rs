@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! PengVIn native ABI v1 entry (`pengvin_mod_entry`).
 //!
-//! Adapt the original 2.5 title hooks to the native host's memory, input and audio services.
+//! Adapt the original 2.5 title hooks to the native host's memory and input services.
 use crate::{SESSION_NEEDED, initialize};
 use native::{HostApi, LogLevel, ModCallbacks, Utf8};
 use pengvin_mod::hooks::{CallbackEx, HookEx, RegsEx};
-use pengvin_mod::session::{
-    AudioV25, HostExt, InputExt, Listeners, NativesExt, Pad, Session, Streams,
-};
+use pengvin_mod::session::{HostExt, InputExt, Listeners, NativesExt, Pad, Session};
 use pengvin_mod::{Before, Hook, Host, Install};
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{CString, c_void};
 use std::mem::{MaybeUninit, offset_of};
 use std::ptr;
 use std::sync::OnceLock;
@@ -116,82 +114,6 @@ unsafe extern "C" fn subscribe_key_edges(
     0
 }
 unsafe extern "C" fn unsubscribe_key_edges(_: usize, _: u64) -> bool {
-    false
-}
-
-// --- Audio streams ---
-
-unsafe extern "C" fn stream_open(_: usize, rate: u32, channels: u16, gain: f32) -> u32 {
-    api().map_or(0, |a| unsafe {
-        (a.audio.stream_open)(a.audio.ctx, rate, channels, gain)
-    })
-}
-unsafe extern "C" fn stream_write(_: usize, handle: u32, samples: *const f32, len: usize) -> usize {
-    api().map_or(0, |a| unsafe {
-        (a.audio.stream_write)(a.audio.ctx, handle, samples, len)
-    })
-}
-unsafe extern "C" fn stream_queued(_: usize, handle: u32) -> usize {
-    api().map_or(0, |a| unsafe {
-        (a.audio.stream_queued)(a.audio.ctx, handle)
-    })
-}
-unsafe extern "C" fn stream_volume(_: usize, handle: u32, gain: f32) {
-    if let Some(a) = api() {
-        unsafe { (a.audio.stream_set_volume)(a.audio.ctx, handle, gain) };
-    }
-}
-unsafe extern "C" fn stream_close(_: usize, handle: u32) {
-    if let Some(a) = api() {
-        unsafe { (a.audio.stream_close)(a.audio.ctx, handle) };
-    }
-}
-unsafe extern "C" fn stream_pause(_: usize, handle: u32, paused: bool) -> bool {
-    api().is_some_and(|a| unsafe { (a.audio.stream_set_paused)(a.audio.ctx, handle, paused) })
-}
-unsafe extern "C" fn stream_flush(_: usize, handle: u32) -> bool {
-    api().is_some_and(|a| unsafe { (a.audio.stream_flush)(a.audio.ctx, handle) })
-}
-// The radio uses only its stream; clips and spatial voices are refused.
-unsafe extern "C" fn no_file(_: usize, _: u32, _: *const c_char, _: f32) -> bool {
-    false
-}
-unsafe extern "C" fn no_pcm(
-    _: usize,
-    _: u32,
-    _: u32,
-    _: u16,
-    _: *const f32,
-    _: usize,
-    _: f32,
-) -> bool {
-    false
-}
-unsafe extern "C" fn no_slot_volume(_: usize, _: u32, _: f32) {}
-unsafe extern "C" fn no_slot(_: usize, _: u32) {}
-unsafe extern "C" fn no_slot_query(_: usize, _: u32) -> bool {
-    false
-}
-unsafe extern "C" fn no_listener(_: usize, _: f32, _: f32, _: f32, _: f32) {}
-unsafe extern "C" fn no_play_at(
-    _: usize,
-    _: *const f32,
-    _: usize,
-    _: u32,
-    _: u16,
-    _: f32,
-    _: f32,
-    _: f32,
-    _: f32,
-    _: f32,
-    _: f32,
-) -> u32 {
-    0
-}
-unsafe extern "C" fn no_move(_: usize, _: u32, _: f32, _: f32, _: f32) -> bool {
-    false
-}
-unsafe extern "C" fn no_voice_value(_: usize, _: u32, _: f32) -> bool {
     false
 }
 
@@ -418,6 +340,13 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
         );
         return false;
     };
+    if !crate::audio::stage(a) {
+        host.log(
+            LogLevel::Error,
+            "Deezer Radio: native radio mixer hook unavailable",
+        );
+        return false;
+    }
     API.store(ptr::from_ref(a) as usize, Ordering::Release);
     let data = unsafe { std::slice::from_raw_parts(a.data_dir.data, a.data_dir.len) };
     let Ok(data) = CString::new(data) else {
@@ -469,31 +398,6 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
         ptr::addr_of_mut!((*session).resolve).write(resolve);
         ptr::addr_of_mut!((*session).invoke).write(invoke);
         ptr::addr_of_mut!((*session).data_dir).write(data.as_ptr());
-        ptr::addr_of_mut!((*session).streams).write(Streams::new(
-            0,
-            stream_open,
-            stream_write,
-            stream_queued,
-            stream_volume,
-            stream_close,
-        ));
-        ptr::addr_of_mut!((*session).audio_v25).write(AudioV25 {
-            ctx: 0,
-            stream_pause,
-            stream_flush,
-            clip_play_file_slot: no_file,
-            clip_play_pcm_slot: no_pcm,
-            clip_volume_slot: no_slot_volume,
-            clip_stop_slot: no_slot,
-            clip_is_playing_slot: no_slot_query,
-            spatial_set_listener: no_listener,
-            spatial_play_at: no_play_at,
-            spatial_move_voice: no_move,
-            spatial_set_volume: no_voice_value,
-            spatial_set_filter: no_voice_value,
-            spatial_stop_voice: no_slot_query,
-            spatial_is_playing: no_slot_query,
-        });
         initialize(session, ptr::null(), &mut install, &mut listeners)
     };
     if !accepted {

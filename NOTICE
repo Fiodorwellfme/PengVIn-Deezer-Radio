@@ -14,8 +14,6 @@ and backend from LARP-SpotifyRadio source commit `21629736fa5b02dc9c4e001efc9fed
 (GPL-3.0-or-later). Alex Guale Muñoz created the original Spotify Radio project:
 <https://github.com/alexguale0508/LARP-SpotifyRadio>.
 
-The shared spatial processing and personal-radio headers in `shared/` come from that project.
-
 The native PengVIn SDK is MIT licensed. The vendored ABI 2.5 SDK is from PengVIn
 commit 4ed43c452ed2ca686fdfc320ee54261291de18fc (see vendor/legacy-sdk/LICENSE).
 

@@ -88,90 +88,6 @@ unsafe extern "C" fn stage_ex(
 ) -> bool {
     unsafe { *(context as *const bool) }
 }
-unsafe extern "C" fn stream_open(_: usize, _: u32, _: u16, _: f32) -> u32 {
-    0
-}
-unsafe extern "C" fn stream_write(_: usize, _: u32, _: *const f32, _: usize) -> usize {
-    0
-}
-unsafe extern "C" fn stream_queued(_: usize, _: u32) -> usize {
-    0
-}
-unsafe extern "C" fn stream_volume(_: usize, _: u32, _: f32) {}
-unsafe extern "C" fn stream_close(_: usize, _: u32) {}
-unsafe extern "C" fn stream_pause(_: usize, _: u32, _: bool) -> bool {
-    true
-}
-unsafe extern "C" fn stream_flush(_: usize, _: u32) -> bool {
-    true
-}
-unsafe extern "C" fn clip_file(_: usize, _: u32, _: *const c_char, _: f32) -> bool {
-    false
-}
-unsafe extern "C" fn clip_pcm(
-    _: usize,
-    _: u32,
-    _: u32,
-    _: u16,
-    _: *const f32,
-    _: usize,
-    _: f32,
-) -> bool {
-    false
-}
-unsafe extern "C" fn listener(_: usize, _: f32, _: f32, _: f32, _: f32) {}
-unsafe extern "C" fn spatial_play(
-    _: usize,
-    _: *const f32,
-    _: usize,
-    _: u32,
-    _: u16,
-    _: f32,
-    _: f32,
-    _: f32,
-    _: f32,
-    _: f32,
-    _: f32,
-) -> u32 {
-    0
-}
-unsafe extern "C" fn spatial_move(_: usize, _: u32, _: f32, _: f32, _: f32) -> bool {
-    false
-}
-unsafe extern "C" fn spatial_volume(_: usize, _: u32, _: f32) -> bool {
-    false
-}
-fn audio_api() -> AudioV25 {
-    AudioV25 {
-        ctx: 0,
-        stream_pause,
-        stream_flush,
-        clip_play_file_slot: clip_file,
-        clip_play_pcm_slot: clip_pcm,
-        clip_volume_slot: stream_volume,
-        clip_stop_slot: stream_close,
-        clip_is_playing_slot: stream_flush,
-        spatial_set_listener: listener,
-        spatial_play_at: spatial_play,
-        spatial_move_voice: spatial_move,
-        spatial_set_volume: spatial_volume,
-        spatial_set_filter: spatial_volume,
-        spatial_stop_voice: stream_flush,
-        spatial_is_playing: stream_flush,
-    }
-}
-fn streams_api() -> Streams {
-    unsafe {
-        Streams::new(
-            0,
-            stream_open,
-            stream_write,
-            stream_queued,
-            stream_volume,
-            stream_close,
-        )
-    }
-}
 fn layout() {
     put(
         BASE + crate::station_label::DISPLAY,
@@ -276,8 +192,6 @@ fn entry_rejects_short_tables_and_unknown_layouts_and_retains_only_owned_callbac
         ptr::addr_of_mut!((*session).resolve).write(resolve);
         ptr::addr_of_mut!((*session).invoke).write(invoke);
         ptr::addr_of_mut!((*session).data_dir).write(data.as_ptr());
-        ptr::addr_of_mut!((*session).streams).write(streams_api());
-        ptr::addr_of_mut!((*session).audio_v25).write(audio_api());
         for (size, major, minor, lsize) in [
             (0, 2, 5, LISTENERS_NEEDED),
             (SESSION_NEEDED - 1, 2, 5, LISTENERS_NEEDED),
@@ -438,8 +352,6 @@ pub(super) fn registry_services() -> Services {
         },
         natives: unsafe { NativesExt::new(exists, invoke16, script_thread) },
         input: unsafe { InputExt::new(0, block, pad_state, in_view, subscribe, unsubscribe) },
-        streams: streams_api(),
-        audio: audio_api(),
         resolve: registry_resolve,
         invoke: registry_invoke,
         data: CString::new("unused").unwrap(),
@@ -701,38 +613,4 @@ fn station_shutdown_does_not_overwrite_another_mods_registry() {
     title.restore(&s);
     assert_eq!(s.ptr(MANAGER + 0x40 + 22 * 8), Some(1234));
     assert_eq!(s.u32(MANAGER + 0x840), Some(142));
-}
-
-#[test]
-fn native_radio_volume_tracks_radio_and_master_sliders_and_rejects_invalid_reads() {
-    for (level, linear) in [
-        (0.0, 1.0),
-        (0.25, 0.56234133),
-        (0.75, 1.0),
-        (1.0, 1.3335215),
-    ] {
-        assert!((Services::receiver_gain(level).unwrap() - linear).abs() < 0.00001);
-    }
-    assert!(Services::receiver_gain(f32::NAN).is_none());
-    assert!(Services::receiver_gain(1.5).is_none());
-    let s = registry_services();
-    MEMORY.with(|m| m.borrow_mut().clear());
-    assert_eq!(s.radio_volume(), None);
-    for radio in 0u32..=10 {
-        for master in 0u32..=10 {
-            put(BASE + 0x9f15e98, &radio.to_le_bytes());
-            put(BASE + 0x9f15eac, &master.to_le_bytes());
-            let gain = s.radio_volume().unwrap();
-            assert!((gain - (radio * master) as f32 / 100.).abs() < 0.000001);
-        }
-    }
-    put(BASE + 0x9f15e98, &11u32.to_le_bytes());
-    assert_eq!(s.radio_volume(), None);
-    put(BASE + 0x9f15e98, &10u32.to_le_bytes());
-    put(BASE + 0x9f15eac, &u32::MAX.to_le_bytes());
-    assert_eq!(s.radio_volume(), None);
-    MEMORY.with(|m| {
-        m.borrow_mut().remove(&(BASE + 0x9f15eac));
-    });
-    assert_eq!(s.radio_volume(), None);
 }
