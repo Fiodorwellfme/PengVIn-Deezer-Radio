@@ -33,6 +33,7 @@ class PlaybackPolicy {
 public:
     void reset() { owned_ = autoTried_ = false; owner_.clear(); track_.clear(); pending_.clear(); deadline_=0; }
     void userAction() { owned_ = false; pending_.clear(); }
+    void manualTransport() { userAction(); autoTried_ = true; }
     bool pending() const { return !pending_.empty(); }
     void sent(const std::string& method, uint64_t now, const Track& track) {
         pending_=method; pendingTrack_=track.id; deadline_=now+1000000000ull;
@@ -66,6 +67,9 @@ public:
         const bool blocked = (f & SR_PAUSED) || !(f & SR_POWERED);
         if (!(f & (SR_PAUSED | SR_POWERED))) autoTried_ = false;
         if (blocked && track.status == "Playing") return "Pause";
+        // The playlist button owns the start. Never resume the old song while
+        // the accessibility worker is finding and activating the selected row.
+        if (!blocked && (f & SR_PLAYLIST)) { manualTransport(); return {}; }
         if (!blocked) {
             const bool start = autoplay && !autoTried_;
             if (track.status == "Playing") autoTried_ = true;

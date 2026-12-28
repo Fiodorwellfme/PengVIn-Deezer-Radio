@@ -3,6 +3,7 @@
 
 #include <dbus/dbus.h>
 #include <memory>
+#include <ctime>
 #include <stdexcept>
 namespace radio {
 namespace {
@@ -25,6 +26,12 @@ Message request(DBusConnection *bus, const char *destination, const char *path,
 std::string string(DBusMessageIter i) {
     if (dbus_message_iter_get_arg_type(&i) != DBUS_TYPE_STRING && dbus_message_iter_get_arg_type(&i) != DBUS_TYPE_OBJECT_PATH) return {};
     const char *s = nullptr; dbus_message_iter_get_basic(&i, &s); return s ? s : "";
+}
+uint64_t timeMs(DBusMessageIter i) {
+    if (dbus_message_iter_get_arg_type(&i)!=DBUS_TYPE_INT64) return 0;
+    dbus_int64_t micros{};
+    dbus_message_iter_get_basic(&i,&micros);
+    return micros>0 ? uint64_t(micros)/1000 : 0;
 }
 bool boolean(DBusMessageIter i) {
     if (dbus_message_iter_get_arg_type(&i) != DBUS_TYPE_BOOLEAN) return false;
@@ -97,9 +104,12 @@ Track Mpris::read(const std::string& player) {
     auto reply = request(bus_, player.c_str(), "/org/mpris/MediaPlayer2", DBUS_INTERFACE_PROPERTIES,
                          "GetAll", "org.mpris.MediaPlayer2.Player");
     Track track; DBusMessageIter i;
+    timespec stamp{}; clock_gettime(CLOCK_MONOTONIC,&stamp);
+    track.sampledNs=uint64_t(stamp.tv_sec)*1000000000ull+stamp.tv_nsec;
     if (!dbus_message_iter_init(reply.get(), &i)) return track;
     dictionary(i, [&](const auto& key, auto value) {
         if (key == "PlaybackStatus") track.status = string(value);
+        else if (key == "Position") track.positionMs = timeMs(value);
         else if (key == "CanControl") track.control = boolean(value);
         else if (key == "CanGoNext") track.next = boolean(value);
         else if (key == "CanGoPrevious") track.previous = boolean(value);
@@ -107,6 +117,7 @@ Track Mpris::read(const std::string& player) {
         else if (key == "CanPause") track.pause = boolean(value);
         else if (key == "Metadata") dictionary(value, [&](const auto& tag, auto data) {
             if (tag == "mpris:trackid") track.id = string(data);
+            else if (tag == "mpris:length") track.durationMs = timeMs(data);
             else if (tag == "mpris:artUrl") track.artwork = string(data);
             else if (tag == "xesam:title") track.title = string(data);
             else if (tag == "xesam:url") track.url = string(data);

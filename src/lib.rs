@@ -6,8 +6,11 @@ mod download;
 mod exit;
 mod favourite;
 mod input;
+mod library;
 mod metadata;
 mod native;
+mod phone;
+mod phone_view;
 mod receiver;
 mod service;
 mod station_label;
@@ -27,7 +30,7 @@ use std::{
     thread::JoinHandle,
 };
 // The launcher reads this ELF section without loading the mod.
-const MOD_INFO: &[u8] = br#"{"name":"Deezer Radio","author":"Local adaptation of Cornelius Nubston's Radio Manager","version":"1.0.0","description":"Tune in to your Deezer Flatpak through the vehicle radio."}"#;
+const MOD_INFO: &[u8] = br#"{"name":"Deezer Radio","author":"Local adaptation of Cornelius Nubston's Radio Manager","version":"1.0.0","description":"Play Deezer through the in-game phone and vehicle radio."}"#;
 #[used]
 #[unsafe(link_section = ".pengvin.mod")]
 static MOD_METADATA: [u8; MOD_INFO.len()] = {
@@ -320,13 +323,16 @@ fn run_tick(player: bool) {
     }
     unsafe {
         let runtime = c.runtime as *mut _;
-        let published = deezer_radio_publish(runtime, &state) == 0;
+        let transport = phone::tick(s, &c.title, runtime, state);
+        let published = deezer_radio_publish(runtime, &transport) == 0;
         audio::select(c.title.station, if published { state.flags } else { 0 });
         let mut info = Info::default();
         let info = (deezer_radio_info(runtime, &mut info) == 0).then_some(info);
         const REQUIRED: u32 = VALID | SELECTED | POWERED | FOCUSED | WHEEL;
-        let active =
-            published && state.flags & (REQUIRED | PAUSED) == REQUIRED && wheel::controls_active();
+        let active = published
+            && !phone::open()
+            && state.flags & (REQUIRED | PAUSED) == REQUIRED
+            && wheel::controls_active();
         let command = INPUT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -347,6 +353,7 @@ fn run_tick(player: bool) {
             }
         }
         wheel::publish(runtime, info.as_ref(), state.flags);
+        phone::publish(info.as_ref());
         metadata::publish(info, state.flags);
     }
 }

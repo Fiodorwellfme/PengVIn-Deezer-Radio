@@ -18,6 +18,9 @@ pub const FOCUSED: u32 = 512;
 pub const WHEEL: u32 = 1024;
 // The whole vehicle receiver, including neighbouring stations.
 pub const RECEIVER_OFF: u32 = 2048;
+pub const PHONE: u32 = 4096;
+pub const PORTABLE: u32 = 8192;
+pub const PLAYLIST: u32 = 16384;
 // UI power follows the selected game receiver, not the player's transport status.
 pub fn radio_on(flags: u32) -> bool {
     // Retuning briefly suspends audio even though the receiver stays on.
@@ -27,7 +30,7 @@ impl State {
     pub fn new() -> Self {
         Self {
             size: size_of::<Self>() as u32,
-            abi: 3,
+            abi: 4,
             timestamp_ns: now(),
             ..Self::default()
         }
@@ -49,12 +52,15 @@ pub struct Info {
     pub playing: u32,
     pub artwork_revision: u64,
     pub track_serial: u64,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub sampled_ns: u64,
 }
 impl Default for Info {
     fn default() -> Self {
         Self {
             size: size_of::<Self>() as u32,
-            abi: 3,
+            abi: 4,
             title: [0; 512],
             artist: [0; 512],
             status: [0; 256],
@@ -66,6 +72,9 @@ impl Default for Info {
             playing: 0,
             artwork_revision: 0,
             track_serial: 0,
+            position_ms: 0,
+            duration_ms: 0,
+            sampled_ns: 0,
         }
     }
 }

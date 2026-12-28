@@ -1,7 +1,7 @@
 name = "Deezer Radio"
 version = "1.0.0"
 author = "Local adaptation of Cornelius Nubston's Radio Manager"
-description = "Tune in to your Deezer Flatpak through the vehicle radio."
+description = "Play Deezer through the in-game phone and vehicle radio."
 library = "libdeezer_radio.so"
 abi = "1.11"
 network = true

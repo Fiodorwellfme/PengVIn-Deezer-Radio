@@ -1627,7 +1627,7 @@ typedef struct pengvin_native_textures_api {
     uint64_t (*create)(uintptr_t ctx, uint32_t width, uint32_t height, const uint8_t *rgba, size_t len);
     /* Replace pixels of the immutable-size image. Retry a busy upload on a later tick. */
     bool (*update)(uintptr_t ctx, uint64_t key, const uint8_t *rgba, size_t len);
-    /* Release this mod's property on a tick. Keys are not reused; the host clears all on close. */
+    /* Release this mod's property on a tick. Keys are not reused. Unreleased keys may remain until process exit. */
     bool (*release)(uintptr_t ctx, uint64_t key);
 } pengvin_native_textures_api_t;
 

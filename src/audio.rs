@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! PipeWire is the only producer. The title's mixer is the only consumer.
+//! PipeWire feeds either the native vehicle mixer or the phone stream.
 //! Neither audio thread waits on the other or calls into desktop services.
+use crate::Services;
 use crate::{
-    SERVICES, Services,
     backend::{PAUSED, POWERED, SELECTED, VALID},
+    native::host,
 };
 use std::{
     ffi::c_void,
-    sync::atomic::{
-        AtomicU64, AtomicUsize,
-        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{
+            AtomicU8, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
+        },
     },
 };
 
@@ -25,6 +29,124 @@ const MIXER: usize = 0xa924088;
 const POOL: usize = 0xa923120;
 static STATION: AtomicU64 = AtomicU64::new(0);
 static PCM: Feed = Feed::new();
+static PORTABLE: OnceLock<Mutex<Option<Portable>>> = OnceLock::new();
+
+// This stream goes straight to the host's clamped output, bypassing RadioDSP.
+// Preserve unity headroom even with the Deezer desktop volume at maximum.
+static PHONE_PERCENT: AtomicU8 = AtomicU8::new(100);
+pub fn phone_volume(delta: i8) -> u8 {
+    let volume = PHONE_PERCENT
+        .load(Relaxed)
+        .saturating_add_signed(delta * 10)
+        .min(100);
+    PHONE_PERCENT.store(volume, Relaxed);
+    volume
+}
+
+struct Portable {
+    gain: f32,
+    primed: bool,
+    services: ::native::Host,
+    handle: u32,
+    samples: Box<[f32; CAPACITY]>,
+}
+impl Drop for Portable {
+    fn drop(&mut self) {
+        let audio = self.services.audio();
+        audio.stream_flush(self.handle);
+        audio.stream_close(self.handle);
+    }
+}
+
+/// Enable a direct stereo host stream for phone playback away from a powered
+/// Deezer vehicle receiver. Called by the serialized runtime worker, never by
+/// PipeWire's process callback. Repeated state publications are idempotent.
+#[unsafe(no_mangle)]
+pub extern "C" fn deezer_portable(enabled: bool) -> bool {
+    let Some(services) = host().and_then(|a| unsafe { ::native::Host::from_raw(a) }) else {
+        return false;
+    };
+    let portable = PORTABLE.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = portable.lock() else {
+        return false;
+    };
+    if enabled {
+        if guard.is_some() {
+            return true;
+        }
+        let audio = services.audio();
+        let Some(handle) = audio.stream_open(48000, 2, 1.0) else {
+            return false;
+        };
+        if !audio.stream_set_paused(handle, true) {
+            audio.stream_close(handle);
+            return false;
+        }
+        *guard = Some(Portable {
+            gain: f32::from(PHONE_PERCENT.load(Relaxed)) / 100.,
+            primed: false,
+            services,
+            handle,
+            samples: Box::new([0.0; CAPACITY]),
+        });
+        true
+    } else {
+        if let Some(stream) = guard.take() {
+            drop(stream);
+        }
+        true
+    }
+}
+
+fn portable_write(data: &[u8]) -> usize {
+    let Some(lock) = PORTABLE.get() else {
+        return 0;
+    };
+    // Never block PipeWire's audio callback on stream open/close or another
+    // host call. The owner thread may retry after this callback returns.
+    let Ok(mut guard) = lock.try_lock() else {
+        return 0;
+    };
+    let Some(stream) = guard.as_mut() else {
+        return 0;
+    };
+    if data.len() / 2 > stream.samples.len() {
+        return 0;
+    }
+    let samples = &mut stream.samples[..data.len() / 2];
+    let target = f32::from(PHONE_PERCENT.load(Relaxed)) / 100.;
+    phone_pcm(data, samples, stream.gain, target);
+    stream.gain = target;
+    let audio = stream.services.audio();
+    let written = audio.stream_write(stream.handle, samples);
+    if !stream.primed {
+        // The host drains 10 ms periods on an independent clock. Queue a
+        // period plus a capture quantum before starting, within its 200 ms ring.
+        let quantum = data.len() / 4;
+        let reserve = (480 + quantum).min(9600 - quantum);
+        if audio.stream_queued(stream.handle) >= reserve {
+            stream.primed = audio.stream_set_paused(stream.handle, false);
+        }
+    }
+    written
+}
+
+// Ramp a level change over one capture block, identically in both channels.
+fn phone_pcm(input: &[u8], output: &mut [f32], from: f32, to: f32) {
+    debug_assert_eq!(input.len(), 2 * output.len());
+    let frames = output.len() / 2;
+    for (i, (pair, out)) in input
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<2>().0)
+        .enumerate()
+    {
+        let scale = (from + (to - from) * ((i + 1) as f32 / frames as f32)) / 32768.;
+        out[0] = f32::from(i16::from_ne_bytes([pair[0], pair[1]])) * scale;
+        out[1] = f32::from(i16::from_ne_bytes([pair[2], pair[3]])) * scale;
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -44,11 +166,16 @@ pub fn output() -> Output {
 }
 unsafe extern "C" fn write(_: *mut c_void, data: *const i16, len: usize) -> usize {
     let epoch = PCM.epoch.load(Acquire);
-    if data.is_null() || len > CAPACITY || !len.is_multiple_of(2) || STATION.load(Acquire) == 0 {
+    if data.is_null() || len > CAPACITY || !len.is_multiple_of(2) {
         return 0;
     }
-    // PipeWire supplies interleaved S16, possibly at an unaligned buffer offset.
+    // A selected vehicle station is the only route into the native radio mixer.
+    // A phone can use the host stream only while that station is inactive.
+    // PipeWire offsets need not be aligned for i16.
     let samples = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len * 2) };
+    if STATION.load(Acquire) == 0 {
+        return portable_write(samples);
+    }
     PCM.push(samples, epoch) * 2
 }
 unsafe extern "C" fn flush(_: *mut c_void) {
@@ -159,7 +286,9 @@ unsafe extern "C" fn mix(_: usize, regs: *mut native::hooks::Regs) {
     if station == 0 {
         return;
     }
-    let Some(s) = SERVICES.get() else { return };
+    let Some(s) = crate::SERVICES.get() else {
+        return;
+    };
     let mixer = unsafe { (*regs).rsi as usize };
     let mut planes = [[0f32; FRAMES]; 2];
     if PCM.pull(&mut planes) && STATION.load(Acquire) as usize == station {
@@ -215,6 +344,38 @@ fn submit(s: &Services, mixer: usize, station: usize, planes: &[[f32; FRAMES]; 2
 mod tests {
     use super::*;
     use crate::tests::{put, registry_services};
+
+    #[test]
+    fn phone_is_unclipped_and_bit_exact_at_full_volume() {
+        let input: Vec<_> = (i16::MIN..=i16::MAX).collect();
+        let mut output = vec![0.; input.len()];
+        let bytes: Vec<_> = input.iter().flat_map(|x| x.to_ne_bytes()).collect();
+        phone_pcm(&bytes, &mut output, 1., 1.);
+        for (src, out) in input.iter().zip(output) {
+            assert!((-1.0..1.0).contains(&out));
+            assert_eq!(out * 32768., f32::from(*src));
+        }
+    }
+    #[test]
+    fn phone_level_is_bounded_and_ramps_in_stereo() {
+        assert_eq!(phone_volume(1), 100);
+        for _ in 0..11 {
+            phone_volume(-1);
+        }
+        assert_eq!(phone_volume(0), 0);
+        for _ in 0..10 {
+            phone_volume(1);
+        }
+        assert_eq!(phone_volume(0), 100);
+        let mut out = [0.; 8];
+        phone_pcm(
+            [16384i16; 8].map(i16::to_ne_bytes).as_flattened(),
+            &mut out,
+            1.,
+            0.,
+        );
+        assert_eq!(out, [0.375, 0.375, 0.25, 0.25, 0.125, 0.125, 0., 0.]);
+    }
 
     #[test]
     fn station_input_adds_two_db_without_clipping_full_scale_samples() {

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <thread>
 
+extern "C" bool deezer_portable(bool enabled);
 extern "C" bool deezer_favourite_needs_read(uint64_t serial);
 
 namespace {
@@ -66,6 +67,7 @@ struct sr_runtime {
         text(info.title,sizeof info.title,track.title); text(info.artist,sizeof info.artist,track.artist);
         text(info.status,sizeof info.status,status);
         info.artwork_revision=artwork.revision();
+        info.position_ms=track.positionMs; info.duration_ms=track.durationMs; info.sampled_ns=track.sampledNs;
         info.playing=track.status=="Playing"; info.routed_streams=audio.routed;
         info.captured_frames=audio.captured; info.rendered_frames=audio.rendered;
         info.underruns=audio.underruns; info.overruns=audio.overruns;
@@ -80,6 +82,7 @@ struct sr_runtime {
         PlaybackPolicy policy;
         std::string owner, status="Waiting for validated game state";
         uint32_t pid{};
+        bool portable=false;
         uint64_t inspected{}, inspectAgain{};
         uint64_t nextRead{}, retryAt{}, commandRetry{};
         try {
@@ -89,6 +92,9 @@ struct sr_runtime {
                 auto effective=state;
                 if (hostPaused.load()) effective.flags|=SR_PAUSED;
                 const auto now=monotonicNs();
+                const bool requested=(effective.flags&(SR_PORTABLE|SR_PAUSED))==SR_PORTABLE && fresh(state,now);
+                if (requested!=portable) portable=deezer_portable(requested) && requested;
+                if(requested && !portable) effective.flags &= ~SR_POWERED;
                 try {
                     if (now>=retryAt && fresh(state,now)) {
                         if (!media) media=std::make_unique<Mpris>();
@@ -114,12 +120,13 @@ struct sr_runtime {
                             if (!audio) audio=std::make_unique<PipeWireAudio>(config,output,&emergencyMute,&hostPaused);
                             audio->update(mixState(effective,now));
                             audioStats=audio->service(pid);
-                            status=audioStats.status;
+                            status=requested && !portable ? "Phone audio stream unavailable" : audioStats.status;
                             // Recheck unanswered lookups on the normal player poll. Deezer's
                             // accessible player can lag the MPRIS track change. Confirmed
                             // tracks only need the slower refresh for external edits.
                             constexpr auto prompt=SR_FOCUSED|SR_SELECTED|SR_POWERED|SR_WHEEL;
-                            if ((effective.flags&(prompt|SR_PAUSED))!=prompt) {
+                            const bool phone=(effective.flags&(SR_PHONE|SR_PAUSED))==SR_PHONE;
+                            if (!phone && (effective.flags&(prompt|SR_PAUSED))!=prompt) {
                                 inspected=0;
                             } else if (output.favourite && !track.id.empty() && owner==lastOwner &&
                                        track.id==lastTrack && (serial!=inspected || now>=inspectAgain ||
@@ -131,17 +138,30 @@ struct sr_runtime {
                             // One bounded transport transaction per cycle; never hold shutdown
                             // behind an entire queue of synchronous D-Bus calls.
                             if (!stop.load() && commands.pop(queued)) {
-                                const auto command=queued.value;
+                                const bool fromPhone=(queued.value&SR_PHONE_COMMAND)!=0;
+                                const auto command=queued.value&~SR_PHONE_COMMAND;
                                 const auto f=effective.flags;
                                 constexpr uint32_t required=SR_FOCUSED|SR_SELECTED|SR_POWERED|SR_WHEEL;
                                 const auto at=monotonicNs();
-                                if ((f&(required|SR_PAUSED))==required && fresh(effective,at) &&
+                                // Phone commands originate exclusively in the SDK's focused callbacks.
+                                // An accepted press may be followed immediately by closing the phone.
+                                const bool permitted=fromPhone ? (f&(SR_FOCUSED|SR_PAUSED))==SR_FOCUSED :
+                                    (f&(required|SR_PAUSED))==required;
+                                if (permitted && fresh(effective,at) &&
                                     at>=queued.at && at-queued.at<=250000000ull && !hostPaused.load() &&
-                                    serial==queued.serial && lastOwner==owner && lastTrack==track.id) {
+                                    (serial==queued.serial || (fromPhone && track.id.empty() && queued.serial==0)) && lastOwner==owner && lastTrack==track.id) {
                                     if (command==SR_FAVOURITE) {
                                         if (output.favourite && !track.id.empty() && media->read(owner).id==track.id)
                                             output.favourite(owner.c_str(),track.id.c_str(),serial,1);
-                                    } else {
+                                    } else if (fromPhone && (command==SR_PLAY || command==SR_PAUSE)) {
+                                        if (command==SR_PAUSE || (f&(SR_POWERED|SR_SELECTED))==(SR_POWERED|SR_SELECTED)) {
+                                            const bool play=command==SR_PLAY;
+                                            if ((track.status=="Playing")==play || media->command(owner,play?"Play":"Pause")) {
+                                                policy.manualTransport();
+                                                track=media->read(owner);
+                                            }
+                                        }
+                                    } else if (command==SR_NEXT || command==SR_PREVIOUS) {
                                         policy.userAction();
                                         media->command(owner,command==SR_NEXT ? "Next" : "Previous");
                                         track=media->read(owner);
@@ -180,6 +200,7 @@ struct sr_runtime {
             // Allocation failure must not escape a thread entry or a C ABI.
         }
         audio.reset();
+        if (portable) deezer_portable(false);
     }
 };
 #define SR_EXPORT extern "C" __attribute__((visibility("default")))
@@ -224,7 +245,8 @@ SR_EXPORT int32_t deezer_radio_publish(sr_runtime *runtime,const sr_state *state
     return 0;
 }
 SR_EXPORT int32_t deezer_radio_command(sr_runtime *runtime,uint32_t command,uint64_t serial) {
-    if (!runtime || command<SR_NEXT || command>SR_FAVOURITE) return -1;
+    const uint32_t method = command & ~SR_PHONE_COMMAND;
+    if (!runtime || method < SR_NEXT || method > ((command & SR_PHONE_COMMAND) ? SR_PAUSE : SR_FAVOURITE)) return -1;
     return runtime->commands.push({command,radio::monotonicNs(),serial}) ? 0 : -2;
 }
 SR_EXPORT int32_t deezer_radio_info(sr_runtime *runtime,sr_info *info) {

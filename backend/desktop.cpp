@@ -2,8 +2,11 @@
 // Talk directly to AT-SPI. No global toolkit switch, screen reader or Python bindings.
 #include "mpris.h"
 #include "pipewire_audio.h"
+#include "playlists.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <charconv>
 #include <dbus/dbus.h>
 #include <deque>
 #include <memory>
@@ -11,6 +14,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 
 namespace {
 using namespace std::chrono_literals;
@@ -18,6 +22,7 @@ using Clock = std::chrono::steady_clock;
 using Message = std::unique_ptr<DBusMessage, decltype(&dbus_message_unref)>;
 constexpr auto accessible = "org.a11y.atspi.Accessible";
 constexpr auto action = "org.a11y.atspi.Action";
+constexpr auto hyperlink = "org.a11y.atspi.Hyperlink";
 constexpr auto root = "/org/a11y/atspi/accessible/root";
 constexpr auto player = "/org/mpris/MediaPlayer2";
 struct Node {
@@ -51,11 +56,17 @@ struct Cursor {
     uint32_t number() { return get<uint32_t>(DBUS_TYPE_UINT32); }
 };
 
+std::atomic<bool> libraryClosed{};
+struct PageChanged : std::runtime_error {
+    PageChanged() : std::runtime_error("Deezer changed the accessibility page") {}
+};
 struct Bus {
+    bool library{};
     DBusConnection *session;
     DBusConnection *spi{};
-    Clock::time_point deadline = Clock::now() + 3500ms;
-    explicit Bus(DBusConnection *session) : session(session) {}
+    Clock::time_point deadline;
+    explicit Bus(DBusConnection *session, std::chrono::milliseconds timeout = 3500ms)
+        : session(session), deadline(Clock::now() + timeout) {}
     ~Bus() {
         if (spi) {
             dbus_connection_close(spi);
@@ -67,15 +78,20 @@ struct Bus {
 
     template <class... Args>
     Message call(DBusConnection *bus, const Node &n, const char *iface, const char *method, Args... args) {
-        if (Clock::now() >= deadline || !bus || !dbus_validate_bus_name(n.bus.c_str(), nullptr) ||
-            !dbus_validate_path(n.path.c_str(), nullptr))
+        if ((library && libraryClosed.load()) || Clock::now() >= deadline || !bus ||
+            !dbus_validate_bus_name(n.bus.c_str(), nullptr) || !dbus_validate_path(n.path.c_str(), nullptr))
             throw std::runtime_error("Desktop unavailable");
         Message msg(dbus_message_new_method_call(n.bus.c_str(), n.path.c_str(), iface, method),
                     dbus_message_unref);
         if (!msg || !dbus_message_append_args(msg.get(), args..., DBUS_TYPE_INVALID))
             throw std::bad_alloc();
-        Message reply(dbus_connection_send_with_reply_and_block(bus, msg.get(), 400, nullptr),
+        DBusError error = DBUS_ERROR_INIT;
+        Message reply(dbus_connection_send_with_reply_and_block(bus, msg.get(), 400, &error),
                       dbus_message_unref);
+        const bool stale = dbus_error_has_name(&error, DBUS_ERROR_UNKNOWN_OBJECT);
+        dbus_error_free(&error);
+        if (stale)
+            throw PageChanged();
         if (!reply || dbus_message_get_type(reply.get()) != DBUS_MESSAGE_TYPE_METHOD_RETURN)
             throw std::runtime_error("Desktop request failed");
         return reply;
@@ -101,17 +117,21 @@ struct Bus {
         auto r = property(spi, n, accessible, "Name");
         return Cursor(r).enter(DBUS_TYPE_VARIANT).str();
     }
-    void children(const Node &n, std::deque<Node> &queue, bool registry = false) {
+    void children(const Node &n, std::deque<Node> &queue, bool registry = false, bool all = false) {
         auto reply = call(spi, n, accessible, "GetChildren");
         auto rows = Cursor(reply).enter(DBUS_TYPE_ARRAY);
-        for (int i = 0; rows.more() && i < 96 && queue.size() < 512; ++i) {
+        for (size_t i = 0; rows.more(); ++i) {
+            if (!all && (i >= 96 || queue.size() >= 512)) {
+                if (registry)
+                    throw std::runtime_error("Incomplete registry");
+                break;
+            }
+
             auto row = rows.enter(DBUS_TYPE_STRUCT);
             Node child{row.str(), row.str(DBUS_TYPE_OBJECT_PATH)};
             if ((registry && child.bus.starts_with(':')) || child.bus == n.bus)
                 queue.push_back(child);
         }
-        if (registry && rows.more())
-            throw std::runtime_error("Incomplete registry");
     }
     std::optional<Node> application(uint32_t pid) {
         std::deque<Node> apps;
@@ -126,21 +146,234 @@ struct Bus {
         }
         return {};
     }
-    Node bar(const Node &app) {
+    std::optional<Node> locate(const Node &app, std::string_view id) {
         std::deque<Node> q{app};
         for (int i = 0; !q.empty() && i < 256; ++i) {
             auto n = q.front();
             q.pop_front();
-            auto reply = call(spi, n, accessible, "GetAttributes");
-            auto rows = Cursor(reply).enter(DBUS_TYPE_ARRAY);
-            while (rows.more()) {
-                auto row = rows.enter(DBUS_TYPE_DICT_ENTRY);
-                if (row.str() == "id" && row.str() == "page_player")
-                    return n;
+            if (attribute(n, "id") == id)
+                return n;
+            children(n, q);
+        }
+        return {};
+    }
+    Node element(const Node &app, std::string_view id) {
+        if (auto node = locate(app, id))
+            return *node;
+        throw std::runtime_error("Deezer page element unavailable");
+    }
+    std::string uri(const Node &n) {
+        int32_t index = 0;
+        auto r = call(spi, n, hyperlink, "GetURI", DBUS_TYPE_INT32, &index);
+        return Cursor(r).str();
+    }
+    std::string role(const Node &n) {
+        auto r = call(spi, n, accessible, "GetRoleName");
+        return Cursor(r).str();
+    }
+    std::string attribute(const Node &n, std::string_view key) {
+        auto r = call(spi, n, accessible, "GetAttributes");
+        auto rows = Cursor(r).enter(DBUS_TYPE_ARRAY);
+        while (rows.more()) {
+            auto row = rows.enter(DBUS_TYPE_DICT_ENTRY);
+            auto k = row.str();
+            auto v = row.str();
+            if (k == key)
+                return v;
+        }
+        return {};
+    }
+    std::deque<Node> list(const Node &n) {
+        std::deque<Node> result;
+        children(n, result, false, true);
+        return result;
+    }
+    bool activate(const Node &n, int32_t index) {
+        auto result = call(spi, n, action, "DoAction", DBUS_TYPE_INT32, &index);
+        return Cursor(result).get<dbus_bool_t>(DBUS_TYPE_BOOLEAN);
+    }
+    // Chromium exposes an anchor as a "jump" action. Never click its cover,
+    // a context menu, or a button based on coordinates.
+    void follow(const Node &link, const std::string &address) {
+        int32_t i = 0;
+        auto r = call(spi, link, action, "GetName", DBUS_TYPE_INT32, &i);
+        if (Cursor(r).str() != "jump" || uri(link) != address || !activate(link, i))
+            throw std::runtime_error("Deezer link unavailable");
+    }
+    // Electron can detach the whole page between the link action and the first
+    // populated grid. Resolve from the application on each observation. Only
+    // observations are retried, never a click whose result might be delayed.
+    struct Grid {
+        std::deque<Node> rows;
+        size_t total;
+    };
+    std::optional<Grid> currentGrid(const Node &app) {
+        auto content = locate(app, "page_content");
+        if (!content)
+            return {};
+        auto sections = list(*content);
+        if (sections.size() < 2)
+            return {};
+        auto header = list(sections.front());
+        if (header.size() < 2)
+            return {};
+        auto count = name(header[1]);
+        size_t total{};
+        if (std::from_chars(count.data(), count.data() + count.size(), total).ec != std::errc{})
+            return {};
+        auto rows = list(sections[1]);
+        if (rows.empty())
+            return {};
+        auto fields = list(rows.front());
+        if (fields.size() < 2 || role(fields[1]) != "heading")
+            return {};
+        auto links = list(fields[1]);
+        if (links.empty() || role(links.front()) != "link")
+            return {};
+        auto href = uri(links.front());
+        if (!href.ends_with("/library/playlists/history") && playlistId(href).empty())
+            return {};
+        return Grid{std::move(rows), total};
+    }
+    bool openLibrary(const Node &app) {
+        std::deque<Node> q{app};
+        while (!q.empty()) {
+            auto n = q.front();
+            q.pop_front();
+            if (role(n) == "link") {
+                auto address = uri(n);
+                if (address.starts_with("https://www.deezer.com/") &&
+                    address.ends_with("/library/playlists")) {
+                    follow(n, address);
+                    return true;
+                }
             }
             children(n, q);
         }
-        throw std::runtime_error("No player bar");
+        return false;
+    }
+    std::deque<Node> libraryPage(const Node &app) {
+        bool followed = false;
+        // The renderer first exposes the last card, then arms the next-page
+        // observer below it. Track the actual boundary, not the number of cards.
+        Node boundary;
+        bool exposed = false;
+        while (Clock::now() < deadline && !libraryClosed.load()) {
+            try {
+                if (auto grid = currentGrid(app)) {
+                    if (grid->rows.size() >= grid->total)
+                        return std::move(grid->rows);
+                    const auto &last = grid->rows.back();
+                    const bool changed = boundary.path != last.path || boundary.bus != last.bus;
+                    if (changed || !exposed) {
+                        // Bring the card into view first, then expose the region
+                        // beneath it on the next layout. Jumping straight to the
+                        // end during navigation can leave pagination untriggered.
+                        constexpr uint32_t bottomEdge = 3, topEdge = 2;
+                        uint32_t edge = changed ? bottomEdge : topEdge;
+                        auto reply =
+                            call(spi, last, "org.a11y.atspi.Component", "ScrollTo", DBUS_TYPE_UINT32, &edge);
+                        if (!Cursor(reply).get<dbus_bool_t>(DBUS_TYPE_BOOLEAN))
+                            throw std::runtime_error("Deezer cannot scroll the playlist grid");
+                        boundary = last;
+                        exposed = !changed;
+                    }
+                    followed = true;
+                }
+            } catch (const PageChanged &) {
+                // The old subtree was removed during this read.
+            }
+            if (!followed)
+                followed = openLibrary(app);
+            std::this_thread::sleep_for(80ms);
+        }
+        throw std::runtime_error("Deezer playlist library unavailable");
+    }
+    static std::string playlistId(std::string_view address) {
+        if (!address.starts_with("https://www.deezer.com/"))
+            return {};
+        auto pos = address.find("/playlist/");
+        if (pos == address.npos)
+            return {};
+        auto id = address.substr(pos + 10);
+        if (id.empty() || id.find_first_not_of("0123456789") != id.npos)
+            return {};
+        return std::string(id);
+    }
+    struct Card {
+        radio::Playlist entry;
+        Node link;
+        std::string href;
+    };
+    std::vector<Card> cards(const Node &app, const std::string &target) {
+        // A lazy-load can also reorder existing cards. Read one complete
+        // snapshot only after the final page is attached.
+        auto rows = libraryPage(app);
+        std::vector<Card> result;
+        std::unordered_set<std::string> ids;
+        for (auto &row : rows) {
+            auto fields = list(row);
+            if (fields.size() < 2 || role(fields[1]) != "heading")
+                continue;
+            auto links = list(fields[1]);
+            if (links.empty() || role(links[0]) != "link")
+                continue;
+            auto href = uri(links[0]);
+            auto id = playlistId(href);
+            if (id.empty() || (!target.empty() && id != target) || !ids.insert(id).second)
+                continue;
+            Card card{{id, name(links[0]), {}}, links[0], href};
+            if (!target.empty())
+                return {card};
+            auto panels = list(fields[0]);
+            if (!panels.empty()) {
+                auto images = list(panels[0]);
+                if (!images.empty())
+                    card.entry.art = attribute(images[0], "src");
+            }
+            result.push_back(std::move(card));
+        }
+        return result;
+    }
+    std::optional<Node> listen(const Node &app, const Card &card) {
+        follow(card.link, card.href);
+        while (Clock::now() < deadline && !libraryClosed.load()) {
+            std::this_thread::sleep_for(80ms);
+            auto page = locate(app, "page_content");
+            if (!page)
+                continue;
+            auto view = list(*page);
+            if (view.empty() || attribute(view.front(), "id") != "page_naboo_playlist")
+                continue;
+            auto layout = list(view.front());
+            if (layout.empty())
+                continue;
+            auto header = list(layout.front());
+            bool match = false;
+            for (const auto &n : header) {
+                if (role(n) == "heading")
+                    match = name(n) == card.entry.name;
+                if (!match || attribute(n, "class").find("chakra-button__group") == std::string::npos)
+                    continue;
+                auto actions = list(n);
+                if (actions.empty())
+                    continue;
+                auto first = list(actions.front());
+                if (first.size() != 1 || role(first.front()) != "button")
+                    continue;
+                auto label = name(first.front());
+                // The active playlist replaces Listen with a status button.
+                // Its action is not a request to start a new playlist.
+                if (label == "Now playing")
+                    return {};
+                if (label.empty())
+                    continue;
+                if (card.href.find("/en/playlist/") != std::string::npos && label != "Listen")
+                    throw std::runtime_error("Unexpected playlist action");
+                return first.front();
+            }
+        }
+        throw std::runtime_error("Cannot confirm Deezer playlist");
     }
     int pressIndex(const Node &n) {
         auto state = call(spi, n, accessible, "GetState");
@@ -262,7 +495,59 @@ Button find(Bus &bus, const Node &bar, const radio::Track &track) {
     return *button;
 }
 } // namespace
-
+extern "C" void deezer_library_shutdown() noexcept { libraryClosed.store(true); }
+namespace radio {
+struct LibrarySession {
+    Mpris media;
+    Bus bus{media.connection(), 12s};
+    std::string owner = media.deezerOwner();
+    Node app;
+    LibrarySession() {
+        bus.library = true;
+        if (owner.empty())
+            throw std::runtime_error("Deezer offline");
+        auto pid = media.pid(owner);
+        if (!deezerFlatpak(pid))
+            throw std::runtime_error("Unexpected player");
+        bus.connect();
+        // The player can publish MPRIS before Chromium registers its AT-SPI tree.
+        // Stay with that same validated owner through the initial registration.
+        while (Clock::now() < bus.deadline && !libraryClosed.load()) {
+            if (auto window = bus.application(pid)) {
+                app = std::move(*window);
+                return;
+            }
+            if (media.deezerOwner() != owner)
+                throw std::runtime_error("Deezer changed during startup");
+            std::this_thread::sleep_for(80ms);
+        }
+        throw std::runtime_error("Deezer accessibility tree unavailable");
+    }
+};
+std::vector<Playlist> playlists() {
+    LibrarySession client;
+    std::vector<Playlist> result;
+    for (auto &card : client.bus.cards(client.app, {}))
+        result.push_back(std::move(card.entry));
+    return result;
+}
+bool playPlaylist(const std::string &id, bool activate) {
+    if (id.empty())
+        return false;
+    LibrarySession client;
+    auto &bus = client.bus;
+    auto entries = bus.cards(client.app, id);
+    if (entries.size() != 1)
+        return false;
+    auto button = bus.listen(client.app, entries.front());
+    if (!button)
+        return client.media.deezerOwner() == client.owner && client.media.read(client.owner).status == "Playing";
+    int index = bus.pressIndex(*button);
+    if (index < 0 || client.media.deezerOwner() != client.owner)
+        return false;
+    return !activate || bus.activate(*button, index);
+}
+} // namespace radio
 // Return the verified saved state, -1 if unavailable, -2 for a changed track.
 extern "C" int32_t deezer_favourite(const char *owner, const char *id, int32_t toggle) noexcept {
     try {
@@ -280,7 +565,7 @@ extern "C" int32_t deezer_favourite(const char *owner, const char *id, int32_t t
         auto app = bus.application(pid);
         if (!app)
             return -1;
-        auto bar = bus.bar(*app);
+        auto bar = bus.element(*app,"page_player");
         auto b = find(bus, bar, track);
         int32_t press = bus.pressIndex(b.node);
         auto current = [&] { return media.deezerOwner() == owner && media.read(owner).id == id; };
@@ -288,8 +573,7 @@ extern "C" int32_t deezer_favourite(const char *owner, const char *id, int32_t t
             return -2;
         if (!toggle)
             return b.state;
-        auto r = bus.call(bus.spi, b.node, action, "DoAction", DBUS_TYPE_INT32, &press);
-        if (!Cursor(r).get<dbus_bool_t>(DBUS_TYPE_BOOLEAN))
+        if (!bus.activate(b.node,press))
             return -1;
         // An uncertain click must never be repeated. Only re-read the player.
         for (int i = 0; i < 6; ++i) {

@@ -29,7 +29,14 @@ fn main() {
             }
         })
         .collect();
-    for source in ["mpris", "pipewire_audio", "runtime", "artwork", "desktop"] {
+    for source in [
+        "mpris",
+        "pipewire_audio",
+        "runtime",
+        "artwork",
+        "desktop",
+        "library",
+    ] {
         build.file(format!("backend/{source}.cpp"));
     }
     build.compile("radio_backend");

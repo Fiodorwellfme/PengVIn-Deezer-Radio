@@ -273,12 +273,47 @@ pub fn inject(key: u8, down: bool) -> bool {
     api().is_some_and(|a| unsafe { (a.input_ext.inject_key)(a.input_ext.ctx, key, down) })
 }
 unsafe extern "C" fn on_key(_: usize, key: u8, down: bool, repeats: u16, _: u8) -> bool {
+    if down {
+        crate::phone::device(true);
+    }
+    if crate::phone::open() {
+        return false;
+    }
     crate::INPUT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
         .is_some_and(|i| i.key(key, down, repeats != 0, crate::backend::now(), in_view()))
 }
+#[derive(Default)]
+struct Shoulders {
+    held: u32,
+    captured: u32,
+}
+impl Shoulders {
+    fn sample(&mut self, buttons: u32, active: bool) -> (u32, i8) {
+        use native::input::{PAD_LEFT_SHOULDER as LB, PAD_RIGHT_SHOULDER as RB};
+        let now = buttons & (LB | RB);
+        let fresh = now & !self.held;
+        self.held = now;
+        self.captured &= now;
+        let step = if active {
+            self.captured |= fresh;
+            match (now, fresh) {
+                (LB, LB) => -1,
+                (RB, RB) => 1,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        (self.captured, step)
+    }
+}
+static SHOULDERS: std::sync::Mutex<Shoulders> = std::sync::Mutex::new(Shoulders {
+    held: 0,
+    captured: 0,
+});
 unsafe extern "C" fn on_gamepad(
     _: usize,
     slot: u32,
@@ -289,6 +324,7 @@ unsafe extern "C" fn on_gamepad(
         return 0;
     }
     if !connected || pad.is_null() {
+        *SHOULDERS.lock().unwrap_or_else(|e| e.into_inner()) = Shoulders::default();
         if let Some(i) = crate::INPUT
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -299,9 +335,25 @@ unsafe extern "C" fn on_gamepad(
         return 0;
     }
     let pad = unsafe { &mut *pad };
-    crate::filter_buttons(&mut pad.buttons)
+    if pad.buttons != 0 {
+        crate::phone::device(false);
+    }
+    let phone = crate::phone::open();
+    let (mask, step) = SHOULDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sample(pad.buttons, phone);
+    if step != 0 {
+        crate::phone::adjust(step);
+    }
+    pad.buttons &= !mask;
+    if phone {
+        return mask;
+    }
+    mask | crate::filter_buttons(&mut pad.buttons)
 }
 unsafe extern "C" fn shutdown(_: usize) {
+    crate::phone::shutdown();
     WATCHES.lock().unwrap_or_else(|e| e.into_inner()).take();
     crate::desktop::handoff();
     if let Some(stop) = LISTENERS.get().and_then(|l| l.shutdown) {
@@ -419,6 +471,9 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
     callbacks.on_gamepad = Some(on_gamepad);
     callbacks.overlay = None;
     crate::wheel::prepare_logo();
+    if let Err(message) = crate::phone::install(host) {
+        host.log(LogLevel::Warn, message);
+    }
     // MPRIS can block. Keep it off the loading and script threads.
     let startup = std::thread::Builder::new()
         .name("deezer-startup".into())
@@ -437,4 +492,26 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod phone_input_tests {
+    use super::*;
+    use native::input::{PAD_A, PAD_LEFT_SHOULDER as LB, PAD_RIGHT_SHOULDER as RB};
+    #[test]
+    fn shoulders_belong_to_app_until_release_and_only_step_once() {
+        let mut s = Shoulders::default();
+        assert_eq!(s.sample(LB, false), (0, 0));
+        assert_eq!(s.sample(LB, true), (0, 0));
+        assert_eq!(s.sample(0, true), (0, 0));
+        assert_eq!(s.sample(LB | PAD_A, true), (LB, -1));
+        assert_eq!(s.sample(LB, true), (LB, 0));
+        assert_eq!(s.sample(LB, false), (LB, 0));
+        assert_eq!(s.sample(0, false), (0, 0));
+        assert_eq!(s.sample(RB, true), (RB, 1));
+        assert_eq!(s.sample(0, true), (0, 0));
+        assert_eq!(s.sample(LB | RB, true), (LB | RB, 0));
+        assert_eq!(s.sample(0, false), (0, 0));
+        assert_eq!(s.sample(RB, false), (0, 0));
+    }
 }

@@ -6,7 +6,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define SR_ABI 3u
+#define SR_ABI 4u
 /* The title adapter supplies snapshots; no game addresses cross this API.
  * Single game-thread producer for publish/command, one metadata reader.
  * destroy must run after both stop; it joins workers before returning.
@@ -15,8 +15,9 @@ enum sr_flags {
     SR_VALID=1, SR_SELECTED=2, SR_POWERED=4, SR_PAUSED=8,
     SR_INTERIOR=16,
     SR_FOCUSED=512, SR_WHEEL=1024, SR_RECEIVER_OFF=2048,
+    SR_PHONE=4096, SR_PORTABLE=8192, SR_PLAYLIST=16384,
 };
-enum sr_command { SR_NEXT=1, SR_PREVIOUS=2, SR_FAVOURITE=3 };
+enum sr_command { SR_NEXT=1, SR_PREVIOUS=2, SR_FAVOURITE=3, SR_PLAY=4, SR_PAUSE=5, SR_PHONE_COMMAND=0x100 };
 typedef struct sr_state {
     uint32_t size, abi, flags, reserved;
     uint64_t timestamp_ns;
@@ -28,6 +29,7 @@ typedef struct sr_info {
     uint32_t routed_streams, playing;
     uint64_t artwork_revision;
     uint64_t track_serial;
+    uint64_t position_ms, duration_ms, sampled_ns;
 } sr_info;
 /* Title mixer input, 48 kHz interleaved stereo S16. Callbacks must be thread-safe and remain
  * valid until destroy returns. write returns the number of accepted samples. */

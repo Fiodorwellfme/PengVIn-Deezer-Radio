@@ -141,7 +141,7 @@ pub fn controls_active() -> bool {
     let at = LAST_FOCUS.load(Ordering::Acquire);
     at != 0 && now().saturating_sub(at) <= 200_000_000
 }
-fn decode(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -182,6 +182,7 @@ unsafe extern "C" fn deezer_decode_cover(
 
 #[derive(Default)]
 struct Art {
+    available: bool,
     revision: u64,
     logo: Vec<u8>,
     cover: Vec<u8>,
@@ -211,12 +212,19 @@ impl Art {
     }
 }
 static ART: Mutex<Art> = Mutex::new(Art {
+    available: false,
     revision: 0,
     logo: Vec::new(),
     cover: Vec::new(),
     powered: false,
     dirty: false,
 });
+
+pub fn cached_cover(revision: u64) -> Option<std::sync::Arc<[u8]>> {
+    let art = ART.lock().unwrap_or_else(|e| e.into_inner());
+    (art.available && revision == art.revision && art.cover.len() == SIZE)
+        .then(|| std::sync::Arc::from(art.cover.as_slice()))
+}
 
 pub fn prepare_logo() {
     if let Some(logo) = decode(LOGO) {
@@ -271,10 +279,12 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     {
         let revision = i.artwork_revision;
         let size = unsafe { deezer_radio_artwork(runtime, revision, std::ptr::null_mut(), 0) };
+        art.available = false;
         if size == SIZE {
             let mut pixels = vec![0; SIZE];
             if unsafe { deezer_radio_artwork(runtime, revision, pixels.as_mut_ptr(), SIZE) } == SIZE
             {
+                art.available = true;
                 art.replace(pixels);
             }
         }

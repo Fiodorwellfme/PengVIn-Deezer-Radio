@@ -590,6 +590,94 @@ impl Title {
         }
         Some(signals)
     }
+    // Use the receiver's own volume so the Radio Volume wheel and phone agree.
+    pub fn phone_radio_volume(
+        &self,
+        s: &Services,
+        seated: bool,
+        delta: i8,
+    ) -> Option<&'static str> {
+        const GET: u64 = 0x93d7_d93c_9651_8e53;
+        const SET: u64 = 0x3abe_57d5_95f9_ad3f;
+        const LEVELS: [(f32, &str); 3] = [(0.25, "LOW"), (0.75, "MED"), (1.0, "HIGH")];
+        let vehicle = if seated {
+            let ped = self.n(s, 4, &[])?;
+            let v = self.n(s, 6, &[ped[0], ped[1], 0])?;
+            [v[0], v[1]]
+        } else {
+            self.exit.candidate()?
+        };
+        if vehicle == [0; 2] || self.n(s, 7, &vehicle)?[0] & 255 == 0 {
+            return None;
+        }
+        let current = f32::from_bits(s.native(GET, &vehicle)?[0] as u32);
+        if !current.is_finite() {
+            return None;
+        }
+        let index: usize = if current > 0.75 {
+            2
+        } else if current > 0. && current <= 0.25 {
+            0
+        } else {
+            1
+        };
+        let next = index.saturating_add_signed(delta as isize).min(2);
+        if next != index {
+            s.native(
+                SET,
+                &[
+                    vehicle[0],
+                    vehicle[1],
+                    u64::from(LEVELS[next].0.to_bits()),
+                    0,
+                ],
+            )?;
+        }
+        Some(LEVELS[next].1)
+    }
+    // Tune only on an explicit phone transport request, never just by opening the phone.
+    pub fn tune(&self, s: &Services, flags: u32) -> Option<()> {
+        let ped = self.n(s, 4, &[])?;
+        let v = self.n(s, 6, &[ped[0], ped[1], 0])?;
+        let vehicle = [v[0], v[1]];
+        if vehicle == [0; 2] || self.n(s, 7, &vehicle)?[0] & 255 == 0 {
+            return None;
+        }
+        if flags & SELECTED == 0 {
+            // The entity station native (title 1.0.2.1, +4c0e3f0) starts by
+            // resolving a packaged audio asset. Our runtime station is already
+            // registered. Submit the same entity request with that station.
+            let _guard = s.lock()?;
+            if !self.find(s, self.manager) || self.station == 0 {
+                return None;
+            }
+            let entity = s.call(0x350170, &[vehicle.as_ptr() as u64])?;
+            if entity == 0 {
+                return None;
+            }
+            let mut mode = 0u32;
+            let mut emitter = [0u64; 2];
+            let mut request = [0u64; 3];
+            let req = request.as_mut_ptr() as u64;
+            let target = emitter.as_mut_ptr() as u64;
+            s.call(0x19770a0, &[std::ptr::from_mut(&mut mode) as u64, 8, 0])?;
+            if s.call(0x1977810, &[entity, target])? & 255 != 0 {
+                s.call(0x177370, &[req, self.station as u64, mode as u64, 8])?;
+                s.call(0x246fb50, &[target, req])?;
+            } else {
+                let receiver = s.call(0x183b4c0, &[entity])?;
+                if receiver == 0 {
+                    return None;
+                }
+                s.call(0x2432760, &[req, self.station as u64, mode as u64, 8, 1, 0])?;
+                s.call(0x173bd90, &[receiver, req, 0])?;
+            }
+        }
+        if flags & RECEIVER_OFF != 0 {
+            s.native(0x31B01D2DA84EFE7B, &[v[0], v[1], 1])?;
+        }
+        Some(())
+    }
     pub fn sample(&mut self, s: &Services) -> Option<State> {
         let mut out = State::new();
         let paused = s.paused()?;
