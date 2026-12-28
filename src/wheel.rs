@@ -431,20 +431,38 @@ unsafe extern "C" fn deezer_decode_cover(
 #[derive(Default)]
 struct Art {
     revision: u64,
-    pixels: Vec<u8>,
+    logo: Vec<u8>,
+    cover: Vec<u8>,
+    powered: bool,
     dirty: bool,
 }
 impl Art {
+    fn pixels(&self) -> &[u8] {
+        if self.powered && !self.cover.is_empty() {
+            &self.cover
+        } else {
+            &self.logo
+        }
+    }
+    fn power(&mut self, powered: bool) {
+        if self.powered != powered {
+            self.powered = powered;
+            self.dirty |= !self.cover.is_empty();
+        }
+    }
     fn replace(&mut self, pixels: Vec<u8>) {
-        if pixels.len() == SIZE && pixels != self.pixels {
-            self.pixels = pixels;
-            self.dirty = true;
+        if pixels.len() == SIZE && pixels != self.cover {
+            let use_logo = pixels == self.logo;
+            self.dirty |= self.powered && !(use_logo && self.cover.is_empty());
+            self.cover = if use_logo { Vec::new() } else { pixels };
         }
     }
 }
 static ART: Mutex<Art> = Mutex::new(Art {
     revision: 0,
-    pixels: Vec::new(),
+    logo: Vec::new(),
+    cover: Vec::new(),
+    powered: false,
     dirty: false,
 });
 static CONFLICT: AtomicBool = AtomicBool::new(false);
@@ -472,14 +490,17 @@ unsafe extern "C" fn patch(
         return;
     }
     let art = ART.lock().unwrap_or_else(|e| e.into_inner());
-    if art.pixels.len() == SIZE {
+    let pixels = art.pixels();
+    if pixels.len() == SIZE {
         // SAFETY: the BC7 callback grants exclusive access to w*h RGBA texels.
-        unsafe { std::ptr::copy_nonoverlapping(art.pixels.as_ptr(), out, SIZE) };
+        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, SIZE) };
     }
 }
 pub fn register_texture(host: &native::Host) {
     if let Some(logo) = decode(LOGO) {
-        ART.lock().unwrap_or_else(|e| e.into_inner()).replace(logo);
+        let mut art = ART.lock().unwrap_or_else(|e| e.into_inner());
+        art.logo = logo;
+        art.dirty = true;
     }
     let gpu = host.gpu_ext();
     gpu.tex_set_enabled(true);
@@ -580,6 +601,13 @@ fn bind(s: &Services, image: usize) {
         s.host.log("Deezer Radio: native image setter unavailable");
     }
 }
+// The wheel style and caption change together. Sample that state even
+// when Deezer is a neighbour, then submit pixels from the normal mod tick
+// after layout, never while the preceding frame is still being built.
+static WHEEL_POWER: AtomicBool = AtomicBool::new(false);
+pub fn set_wheel_power(powered: bool) {
+    WHEEL_POWER.store(powered, Ordering::Release);
+}
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     let open = flags & WHEEL != 0;
     ACTIVE.store(open, Ordering::Release);
@@ -605,6 +633,7 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
         }
     }
     let mut art = ART.lock().unwrap_or_else(|e| e.into_inner());
+    art.power(WHEEL_POWER.load(Ordering::Acquire));
     if let Some(i) = info
         && i.artwork_revision != art.revision
         && !runtime.is_null()
@@ -649,18 +678,35 @@ mod tests {
     #[test]
     fn only_different_pixels_require_an_upload() {
         let logo = decode(LOGO).unwrap();
-        let mut a = Art::default();
-        a.replace(logo.clone());
-        assert!(a.dirty);
-        a.dirty = false;
+        let mut a = Art {
+            logo: logo.clone(),
+            ..Art::default()
+        };
+        a.power(true);
         a.replace(logo.clone());
         a.replace(vec![]);
         assert!(!a.dirty);
-        assert_eq!(a.pixels, logo);
-        let mut changed = logo;
+        assert_eq!(a.pixels(), logo);
+        let mut changed = logo.clone();
         changed[0] ^= 1;
-        a.replace(changed);
+        a.replace(changed.clone());
         assert!(a.dirty);
+        a.dirty = false;
+        a.replace(changed.clone());
+        a.power(true);
+        assert!(!a.dirty);
+        a.power(false);
+        assert!(a.dirty);
+        assert_eq!(a.pixels(), logo);
+        a.dirty = false;
+        changed[1] ^= 1;
+        a.replace(changed.clone());
+        a.power(false);
+        assert!(!a.dirty);
+        assert_eq!(a.pixels(), logo);
+        a.power(true);
+        assert!(a.dirty);
+        assert_eq!(a.pixels(), changed);
         assert!(decode(b"bad jpeg").is_none());
     }
     #[test]

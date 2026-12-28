@@ -18,6 +18,11 @@ const SONG: u32 = 0x9809dd82;
 const ARTIST: u32 = 0x9cd9cb41;
 const TEXT: u32 = 0xb5a7cd47;
 const RAW: u32 = 0x6844ca32;
+// Style applied to the native track widget in the same UI update as
+// the localized OFF text and the power action. The receiver can change
+// a script tick earlier, before either label changes.
+const TRACK_OFF: u32 = 0x8e2b8a34;
+const TRACK_ON: u32 = 0x8a804fc8;
 #[derive(Default)]
 struct Ui {
     powered: bool,
@@ -138,48 +143,67 @@ unsafe extern "win64" fn before_empty_caption(regs: *mut Regs) {
     let widget = regs.rcx as usize;
     regs.rax = skip_write(|s| owns_caption(s, widget));
 }
-// Re-publishing the same localized tap action strips the hold prompt for
-// one frame. A different tap action, language or widget must pass through.
+// The native formatter publishes the new power action after applying the
+// track style but can draw it before the layout pass. Complete the matching
+// track and hold action here so the first powered frame is already usable.
 unsafe extern "win64" fn before_formatted_text(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     let widget = regs.rcx as usize;
     let incoming = regs.rdx as usize;
     regs.rax = if HINT_WIDGET.load(Ordering::Acquire) == widget && widget != 0 {
-        skip_write(|s| repeats_action(s, widget, incoming) == Some(true))
+        skip_write(|s| format_action(s, widget, incoming).is_some())
     } else {
         0
     };
 }
-fn repeats_action(s: &Services, widget: usize, incoming: usize) -> Option<bool> {
-    if name(s, widget)? != crate::wheel::POWER_TEXT {
+fn format_action(s: &Services, widget: usize, incoming: usize) -> Option<()> {
+    let (context, label) = caption_owner(s, None)?;
+    let (slots, count) = registry(s, context)?;
+    let fields = crate::wheel::fields(s, context, slots, count)?;
+    let (index, _) = crate::wheel::power(s, context)?;
+    let song = fields[1]?;
+    let row = live(s, context, song, SONG)?;
+    if live(s, context, index, crate::wheel::POWER_TEXT)? != widget
+        || s.u32(row + 0x12c)? != TRACK_ON
+    {
         return None;
     }
-    let original = read_power_label(s, widget, None)?;
-    let mut buffer = [0; 512];
-    let label = &mut buffer[..original.len()];
-    s.bytes(incoming, label)?;
-    Some(label == original)
+    let info = UI.lock().unwrap_or_else(|e| e.into_inner()).info.clone();
+    if s.u64(row + 0x190)? == 0 {
+        bind_track(s, context, label, song, &info)?;
+    }
+    let saved = favorite_state(&info)?;
+    let value = power_value(s, incoming, Some(saved))?;
+    if text(s, widget)? != value {
+        // Use the original copying setter. The caller still sends its
+        // normal dirty notification and the temporary buffer stays local.
+        s.call(0xb84d20, &[widget as u64, value.as_ptr() as u64])?;
+    }
+    Some(())
 }
 fn owns_caption(s: &Services, widget: usize) -> bool {
-    let (context, slots, index) = {
+    caption_owner(s, Some(widget)).is_some()
+}
+fn caption_owner(s: &Services, expected: Option<usize>) -> Option<(usize, usize)> {
+    let (context, slots, index, widget) = {
         let written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = &written[0] else {
-            return false;
-        };
-        if entry.widget != widget {
-            return false;
-        }
-        (entry.context, entry.slots, entry.index)
+        let entry = written[0].as_ref()?;
+        (entry.context, entry.slots, entry.index, entry.widget)
     };
-    registry(s, context).map(|r| r.0) == Some(slots)
-        && live(s, context, index, MEDIA) == Some(widget)
-        && text(s, widget).as_deref() == Some(crate::service::utf8())
+    (expected.is_none_or(|w| w == widget)
+        && registry(s, context)?.0 == slots
+        && live(s, context, index, MEDIA)? == widget
+        && text(s, widget)? == crate::service::utf8())
+    .then_some((context, index))
 }
 fn text(s: &Services, widget: usize) -> Option<Vec<u8>> {
     let p = s.u64(widget + 0x190)? as usize;
     if p == 0 {
         return Some(vec![0]);
     }
+    read_string(s, p)
+}
+fn read_string(s: &Services, p: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for i in 0..512 {
         let b = s.u8(p + i)?;
@@ -347,8 +371,7 @@ fn power_label(current: &[u8], saved: Option<bool>) -> Option<Vec<u8>> {
     value.push(0);
     Some(value)
 }
-fn read_power_label(s: &Services, widget: usize, saved: Option<bool>) -> Option<Vec<u8>> {
-    let at = s.ptr(widget + 0x190)?;
+fn power_value(s: &Services, at: usize, saved: Option<bool>) -> Option<Vec<u8>> {
     let mut label = [0; 128];
     // Read a short label in one host call, falling back at a page boundary.
     if s.bytes(at, &mut label).is_some()
@@ -356,15 +379,15 @@ fn read_power_label(s: &Services, widget: usize, saved: Option<bool>) -> Option<
     {
         power_label(&label[..=n], saved)
     } else {
-        power_label(&text(s, widget)?, saved)
+        power_label(&read_string(s, at)?, saved)
     }
 }
-fn power_hint(s: &Services, context: usize, saved: Option<bool>) -> Option<()> {
+fn power_hint(s: &Services, context: usize, preview: bool, saved: Option<bool>) -> Option<()> {
     let (index, picture) = crate::wheel::power(s, context)?;
     let widget = live(s, context, index, crate::wheel::POWER_TEXT)?;
     crate::input::power_picture(picture);
-    HINT_WIDGET.store(if saved.is_some() { widget } else { 0 }, Ordering::Release);
-    let value = read_power_label(s, widget, saved)?;
+    HINT_WIDGET.store(if preview { widget } else { 0 }, Ordering::Release);
+    let value = power_value(s, s.ptr(widget + 0x190)?, saved)?;
     s.call(0x22b8850, &[widget as u64, &TEXT as *const _ as u64])?;
     if live(s, context, index, crate::wheel::POWER_TEXT)? != widget {
         return None;
@@ -381,6 +404,13 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
     let Some(fields) = crate::wheel::fields(s, context, slots, count) else {
         return Some(());
     };
+    let song = fields[1]?;
+    let powered = match s.u32(live(s, context, song, SONG)? + 0x12c)? {
+        TRACK_OFF => false,
+        TRACK_ON => true,
+        _ => UI.lock().unwrap_or_else(|e| e.into_inner()).powered,
+    };
+    crate::wheel::set_wheel_power(powered);
     // One geometry sample per layout pass for art, actions and caption.
     let centred = crate::wheel::update(s, context);
     let label = fields[0]?;
@@ -390,31 +420,32 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         None => ours(&text(s, live(s, context, label, MEDIA)?)?),
     };
     if !preview {
-        let _ = power_hint(s, context, None);
+        let _ = power_hint(s, context, false, None);
         clear_written(s, context);
         return Some(());
     }
-    let (info, powered) = {
-        let ui = UI.lock().unwrap_or_else(|e| e.into_inner());
-        (ui.info.clone(), ui.powered)
-    };
-    let saved = if powered && crate::wheel::controls_active() {
-        crate::favourite::saved(info.track_serial)
-    } else {
-        None
-    };
-    let _ = power_hint(s, context, saved);
-    // The powered-off wheel uses a generic native label even over the station's name.
-    // Its original value is restored along with the track fields on detune.
-    let (name, mut title, artist) = (
-        crate::service::utf8(),
-        bounded(&info.title),
-        bounded(&info.artist),
-    );
-    bind(s, context, label, label, MEDIA, name)?;
-    let song = fields[1]?;
-    // The wheel hides the track row itself while off and can reveal it
-    // before layout. Keep the track ready there across power changes.
+    let info = powered.then(|| UI.lock().unwrap_or_else(|e| e.into_inner()).info.clone());
+    let saved = info.as_ref().and_then(favorite_state);
+    let _ = power_hint(s, context, true, saved);
+    bind(s, context, label, label, MEDIA, crate::service::utf8())?;
+    // The native TEXT update already cleared RAW and bound localized OFF.
+    // Writing any track here would replace that binding on every toggle.
+    let Some(info) = info else { return Some(()) };
+    bind_track(s, context, label, song, &info)?;
+    if let Some(artist) = fields[2] {
+        bind(s, context, label, artist, ARTIST, b" \0")?;
+    }
+    Some(())
+}
+fn favorite_state(info: &Info) -> Option<bool> {
+    if !crate::wheel::controls_active() {
+        return None;
+    }
+    crate::favourite::saved(info.track_serial)
+}
+fn bind_track(s: &Services, context: usize, label: usize, song: usize, info: &Info) -> Option<()> {
+    let mut title = bounded(&info.title);
+    let artist = bounded(&info.artist);
     // The silent station template collapses the separate artist row.
     if artist[0] != 0 {
         title.pop();
@@ -425,11 +456,7 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         title = bounded(&title);
     }
     let title = if title == [0] { b" \0".to_vec() } else { title };
-    bind(s, context, label, song, SONG, &title)?;
-    if let Some(artist) = fields[2] {
-        bind(s, context, label, artist, ARTIST, b" \0")?;
-    }
-    Some(())
+    bind(s, context, label, song, SONG, &title)
 }
 unsafe extern "win64" fn layout(regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
@@ -510,18 +537,12 @@ mod tests {
         put(hint, &((s.host.base + 0x61a2c90) as u64).to_le_bytes());
         put(hint + 0x80, &0x2c790e9cu32.to_le_bytes());
         put(hint + 0x134, &crate::wheel::POWER_TEXT.to_le_bytes());
-        for decorated in [&add, &remove] {
-            raw(hint, decorated);
-            put(incoming, base);
-            assert_eq!(repeats_action(&s, hint, incoming), Some(true));
-            put(incoming, b"Turn On\0");
-            assert_eq!(repeats_action(&s, hint, incoming), Some(false));
-        }
-        raw(hint, base);
         put(incoming, base);
-        assert_eq!(repeats_action(&s, hint, incoming), None);
+        assert_eq!(power_value(&s, incoming, Some(false)), Some(add));
+        assert_eq!(power_value(&s, incoming, Some(true)), Some(remove));
+        assert_eq!(format_action(&s, hint, incoming), None);
         let slots = context + 0x10000;
-        put(context + 0x12e4, &8u32.to_le_bytes());
+        put(context + 0x12e4, &11u32.to_le_bytes());
         put(context + 0x12e8, &(slots as u64).to_le_bytes());
         let fields: [usize; 3] = std::array::from_fn(|i| context + 0x20000 + i * 0x1000);
         for (i, (&widget, name)) in fields.iter().zip([MEDIA, SONG, ARTIST]).enumerate() {
@@ -532,6 +553,25 @@ mod tests {
             put(widget + 0x134, &name.to_le_bytes());
             put(slots + i * 8, &(widget as u64).to_le_bytes());
         }
+        let row = context + 0x6000;
+        let icon = context + 0x7000;
+        for (i, (w, class, name)) in [
+            (row, 0x631ad00, 0x7757a19bu32),
+            (icon, 0x619d8f0, 0xd63ef57a),
+            (hint, 0x61a2c90, crate::wheel::POWER_TEXT),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(w, &[0; 0x400]);
+            put(w, &((s.host.base + class) as u64).to_le_bytes());
+            put(w + 0x70, &(row as u64).to_le_bytes());
+            put(w + 0x80, &0x2c790e9cu32.to_le_bytes());
+            put(w + 0x130, &((i + 8) as u32).to_le_bytes());
+            put(w + 0x134, &name.to_le_bytes());
+            put(slots + (i + 8) * 8, &(w as u64).to_le_bytes());
+        }
+        raw(hint, b"Turn On\0");
         let nodes: [usize; 5] = std::array::from_fn(|i| context + 0x30000 + i * 0x1000);
         for (i, (&widget, (class, name))) in nodes
             .iter()
@@ -590,6 +630,15 @@ mod tests {
             | crate::backend::POWERED
             | crate::backend::INTERIOR;
         let off = (on & !crate::backend::POWERED) | crate::backend::RECEIVER_OFF;
+        let native_power = |powered| {
+            let style = if powered { TRACK_ON } else { TRACK_OFF };
+            put(song + 0x12c, &style.to_le_bytes());
+            if !powered {
+                raw(song, b"\0");
+                put(song + 0x198, &0x2ba428deu32.to_le_bytes());
+            }
+        };
+        native_power(false);
         publish(Some(info.clone()), off);
         raw(label, b"OFF\0");
         raw(song, b"\0");
@@ -597,8 +646,8 @@ mod tests {
         refresh(&s, context).unwrap();
         assert_eq!(crate::wheel::update(&s, context), Some(true));
         assert_eq!(text(&s, label).unwrap(), b"Deezer Radio\0");
-        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
-        assert_eq!(text(&s, artist).unwrap(), b" \0");
+        assert_eq!(text(&s, song).unwrap(), b"\0");
+        assert_eq!(text(&s, artist).unwrap(), b"\0");
         assert!(owns_caption(&s, label));
         assert!(!owns_caption(&s, song));
         put(slots, &(song as u64).to_le_bytes());
@@ -606,29 +655,43 @@ mod tests {
         put(slots, &(label as u64).to_le_bytes());
         publish(Some(info.clone()), on);
         refresh(&s, context).unwrap();
+        assert_eq!(text(&s, song).unwrap(), b"\0");
+        assert_eq!(format_action(&s, hint, incoming), None);
+        native_power(true);
+        put(song + 0x190, &0u64.to_le_bytes());
+        // Before the next layout, even with no favorite result yet.
+        let _ = format_action(&s, hint, incoming);
+        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
+        refresh(&s, context).unwrap();
         assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
         for flags in [0, on & !crate::backend::POWERED] {
             publish(None, flags);
             refresh(&s, context).unwrap();
             assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
         }
-        // Toggling power must not churn the hidden track or station name.
+        // The script and layout can observe a toggle in different frames.
         WRITES.with(|w| w.borrow_mut().clear());
         publish(None, off);
         refresh(&s, context).unwrap();
         assert_eq!(text(&s, label).unwrap(), b"Deezer Radio\0");
         assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
+        native_power(false);
+        refresh(&s, context).unwrap();
+        assert_eq!(text(&s, song).unwrap(), b"\0");
+        assert_eq!(s.u32(song + 0x198), Some(0x2ba428de));
+        WRITES.with(|w| assert!(w.borrow().is_empty()));
         publish(None, on);
+        native_power(true);
         refresh(&s, context).unwrap();
         assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
         publish(None, off);
+        native_power(false);
         refresh(&s, context).unwrap();
-        WRITES.with(|w| assert!(w.borrow().is_empty()));
         // While powered off the native model stays "OFF" across the switch,
         // so it does not rewrite any of the shared text fields itself.
         select(false);
         refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b" \0");
+        assert_eq!(text(&s, song).unwrap(), b"\0");
         assert_eq!(text(&s, label).unwrap(), b"OFF\0");
         assert!(!owns_caption(&s, label));
         WRITES.with(|w| w.borrow_mut().clear());
@@ -640,6 +703,7 @@ mod tests {
         refresh(&s, context).unwrap();
         info.title[..6].copy_from_slice(b"Other\0");
         publish(Some(info), on);
+        native_power(true);
         refresh(&s, context).unwrap();
         assert_eq!(text(&s, song).unwrap(), b"Other - Artist\0");
         // A native station label can arrive before the tile finishes moving.
