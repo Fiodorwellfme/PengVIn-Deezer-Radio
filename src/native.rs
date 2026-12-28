@@ -17,9 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The pinned host table, valid until after `shutdown` returns.
 static STARTUP: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
-unsafe extern "C" {
-    fn deezer_radio_startup_pause() -> i32;
-}
 static API: AtomicUsize = AtomicUsize::new(0);
 /// The 2.5 listeners the mod published during initialization.
 static LISTENERS: OnceLock<Callbacks> = OnceLock::new();
@@ -382,6 +379,7 @@ unsafe extern "C" fn on_gamepad(
     crate::filter_buttons(&mut pad.buttons)
 }
 unsafe extern "C" fn shutdown(_: usize) {
+    crate::desktop::handoff();
     if let Some(stop) = LISTENERS.get().and_then(|l| l.shutdown) {
         stop();
     }
@@ -511,16 +509,8 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
     let startup = std::thread::Builder::new()
         .name("deezer-startup".into())
         .spawn(|| {
-            let result = unsafe { deezer_radio_startup_pause() };
             if let Some(host) = api().and_then(|a| unsafe { native::Host::from_raw(a) }) {
-                match result {
-                    1 => host.log(LogLevel::Info, "Deezer Radio: paused Deezer at launch"),
-                    -1 => host.log(
-                        LogLevel::Warn,
-                        "Deezer Radio: startup pause unavailable, retrying in game",
-                    ),
-                    _ => {}
-                }
+                crate::desktop::prepare(&host);
             }
         });
     match startup {

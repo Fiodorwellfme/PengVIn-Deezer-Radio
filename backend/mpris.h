@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <string>
+#include <vector>
 #include <cstdint>
 
 struct DBusConnection;
 namespace radio {
-struct Track { std::string title, artist, status, id, artwork, url; bool control{}, next{}, previous{}, play{}, pause{}; };
+struct Track { std::string title, artist, status, id, artwork, url; bool control{}, next{}, previous{}, play{}, pause{}; std::vector<std::string> artists; };
 class Mpris {
     DBusConnection *bus_{};
 public:
@@ -13,6 +14,7 @@ public:
     ~Mpris();
     Mpris(const Mpris&) = delete;
     Mpris& operator=(const Mpris&) = delete;
+    DBusConnection* connection() const { return bus_; }
     std::string deezerOwner();
     std::string owner(const std::string& player);
     uint32_t pid(const std::string& owner);

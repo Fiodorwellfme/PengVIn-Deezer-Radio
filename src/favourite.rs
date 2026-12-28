@@ -11,8 +11,8 @@ use std::{
 };
 
 struct Job {
-    owner: String,
-    id: String,
+    owner: std::ffi::CString,
+    id: std::ffi::CString,
     serial: u64,
     toggle: bool,
 }
@@ -29,41 +29,24 @@ pub fn saved(serial: u64) -> Option<bool> {
     (serial != 0 && value >> 1 == serial).then_some(value & 1 != 0)
 }
 
+unsafe extern "C" {
+    fn deezer_favourite(owner: *const c_char, id: *const c_char, toggle: i32) -> i32;
+}
+
 fn run(host: &Host, job: Job) {
-    let args = [
-        "/usr/bin/timeout",
-        "4",
-        "/usr/bin/python3",
-        "-I",
-        "-c",
-        include_str!("favourite.py"),
-        &job.owner,
-        &job.id,
-        if job.toggle { "toggle" } else { "inspect" },
-    ];
-    let result = host
-        .programs()
-        .start(&args, None, 0, false)
-        .ok()
-        .and_then(|run| {
-            let mut answer = [0; 32];
-            let started = std::time::Instant::now();
-            let n = crate::download::read_all(run.output, &mut answer, || {
-                started.elapsed().as_secs() >= 5
-            })?;
-            Some(String::from_utf8_lossy(&answer[..n]).trim().to_owned())
-        });
-    let answer = match result.as_deref() {
-        Some("saved" | "added") => job.serial << 1 | 1,
-        Some("unsaved" | "removed") => job.serial << 1,
+    let result =
+        unsafe { deezer_favourite(job.owner.as_ptr(), job.id.as_ptr(), i32::from(job.toggle)) };
+    let answer = match result {
+        1 => job.serial << 1 | 1,
+        0 => job.serial << 1,
         _ => 0,
     };
     ANSWER.store(answer, Ordering::Release);
     if job.toggle {
-        match result.as_deref() {
-            Some("added") => host.log(LogLevel::Info, "Deezer Radio: favourite added"),
-            Some("removed") => host.log(LogLevel::Info, "Deezer Radio: favourite removed"),
-            Some("changed") => host.log(
+        match result {
+            1 => host.log(LogLevel::Info, "Deezer Radio: favourite added"),
+            0 => host.log(LogLevel::Info, "Deezer Radio: favourite removed"),
+            -2 => host.log(
                 LogLevel::Info,
                 "Deezer Radio: track changed, favourite cancelled",
             ),
@@ -119,8 +102,8 @@ pub unsafe extern "C" fn request(
         }
         if let Some(worker) = slot.as_ref() {
             let job = Job {
-                owner: owner.to_owned(),
-                id: id.to_owned(),
+                owner: std::ffi::CString::new(owner).unwrap(),
+                id: std::ffi::CString::new(id).unwrap(),
                 serial,
                 toggle: toggle != 0,
             };

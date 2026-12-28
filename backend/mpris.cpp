@@ -114,7 +114,8 @@ Track Mpris::read(const std::string& player) {
                 DBusMessageIter artist; dbus_message_iter_recurse(&data, &artist);
                 while (dbus_message_iter_get_arg_type(&artist) == DBUS_TYPE_STRING) {
                     if (!track.artist.empty()) track.artist += ", ";
-                    track.artist += string(artist); dbus_message_iter_next(&artist);
+                    track.artists.push_back(string(artist));
+                    track.artist += track.artists.back(); dbus_message_iter_next(&artist);
                 }
             }
         });

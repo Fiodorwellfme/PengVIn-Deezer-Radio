@@ -192,7 +192,7 @@ SR_EXPORT int32_t deezer_radio_startup_pause() {
         radio::Mpris media;
         const auto owner=media.deezerOwner();
         if (owner.empty() || !radio::deezerFlatpak(media.pid(owner))) return 0;
-        if (media.read(owner).status!="Playing") return 0;
+        if (media.read(owner).status!="Playing") return 2; // Connected, already quiet.
         return media.command(owner,"Pause") ? 1 : -1;
     } catch (...) { return -1; }
 }

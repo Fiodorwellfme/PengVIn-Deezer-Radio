@@ -5,8 +5,8 @@ A standalone Linux mod that adds Deezer to the vehicle radio wheel. The wheel dr
 ## Requirements
 
 - PengVIn with native mod ABI 1.4. Tested with PengVIn 0.3.3 and title build 1.0.2.1 on Linux x86-64. The mod checks the title layout at startup.
-- A signed-in, running Deezer Flatpak (`dev.aunetx.deezer`), a session D-Bus, PipeWire and `curl` for artwork.
-- For favorites, the Deezer player bar must expose its favorite button through desktop accessibility (AT-SPI). The helper uses system Python 3, PyGObject and the AT-SPI 2 bindings. It uses the button in your existing session and stores no credentials.
+- A signed-in Deezer Flatpak (`dev.aunetx.deezer`), a session D-Bus, PipeWire and `curl` for artwork.
+- Favorites use the desktop AT-SPI bus and the signed-in Deezer player bar. The mod calls AT-SPI directly. No Python packages, OAuth tokens or global accessibility setting are needed. It recognizes English and French button labels. If it cannot verify the player, track and button, it skips the action.
 - Enable PengVIn’s Radio Volume mod for the Low, Medium and High wheel settings.
 
 ## Build and install
@@ -26,7 +26,9 @@ With the title closed, create a `deezer-radio` directory in PengVIn’s mods fol
 
 ## Controls
 
-Open the vehicle radio wheel and select Deezer Radio. The mod pauses existing Deezer playback at startup. Selecting the station with the radio on starts playback.
+At startup the mod pauses existing playback or opens the installed Deezer Flatpak. If the running player is missing from a working accessibility bus, the mod requests a graceful quit through MPRIS and relaunches Deezer once with app-specific accessibility flags. It leaves an accessible player running and never force-closes the app. Selecting Deezer Radio with the vehicle radio on starts playback.
+
+With Deezer volume normalization enabled, a fixed −7 dB adjustment brings a nominal −15 LUFS stream close to the measured native Medium level. Low and High apply the vehicle receiver’s −5 dB and +2.5 dB steps. The mod preserves changes in dynamics within a track and leaves Deezer’s normalization preference alone.
 
 | Input | Action |
 | --- | --- |

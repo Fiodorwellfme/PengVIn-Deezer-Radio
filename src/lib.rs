@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod audio;
 mod backend;
+mod desktop;
 mod download;
 mod exit;
 mod favourite;
@@ -284,6 +285,7 @@ fn run_tick(player: bool) {
     }
     let state = c.title.sample(s).unwrap_or_else(State::new);
     if c.runtime == 0 && state.flags & VALID != 0 {
+        desktop::handoff();
         let Some(audio) = audio::Audio::open(s) else {
             c.disable(s, "Deezer Radio: PengVIn audio stream unavailable");
             return;
