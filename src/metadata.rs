@@ -343,7 +343,6 @@ fn clear_written(s: &Services, context: usize) {
 // draws both actions in its power row and handles device changes itself.
 const ADD: &[u8] = b"   /   (Hold) Add to favorites";
 const REMOVE: &[u8] = b"   /   (Hold) Remove from favorites";
-const TOGGLE: &[u8] = b"   /   (Hold) Toggle favorite";
 fn power_label(current: &[u8], hint: Option<&[u8]>) -> Option<Vec<u8>> {
     // A different layout pass can receive the previous pass's decorated
     // label. Derive the base from the live row, independent of thread/slot.
@@ -352,7 +351,6 @@ fn power_label(current: &[u8], hint: Option<&[u8]>) -> Option<Vec<u8>> {
     while let Some(label) = original
         .strip_suffix(ADD)
         .or_else(|| original.strip_suffix(REMOVE))
-        .or_else(|| original.strip_suffix(TOGGLE))
     {
         original = label;
     }
@@ -409,10 +407,11 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         _ => UI.lock().unwrap_or_else(|e| e.into_inner()).powered,
     };
     crate::wheel::set_wheel_power(powered);
-    // One geometry sample per layout pass for art, actions and caption.
-    let centred = crate::wheel::update(s, context);
+    // The title switches its label before the artwork reaches the centre.
+    // Always give a named native station priority over the moving tile.
+    let candidate = crate::wheel::update(s, context);
     let label = fields[0]?;
-    let preview = match centred {
+    let preview = match candidate {
         Some(false) => false,
         Some(true) => writable(&text(s, live(s, context, label, MEDIA)?)?),
         None => ours(&text(s, live(s, context, label, MEDIA)?)?),
@@ -443,8 +442,7 @@ fn favorite_hint(info: &Info) -> Option<&'static [u8]> {
     }
     Some(match crate::favourite::saved(info.track_serial) {
         Some(true) => REMOVE,
-        Some(false) => ADD,
-        None => TOGGLE,
+        Some(false) | None => ADD,
     })
 }
 fn bind_track(s: &Services, context: usize, label: usize, song: usize, info: &Info) -> Option<()> {
@@ -528,10 +526,10 @@ mod tests {
             ..Info::default()
         };
         assert_eq!(favorite_hint(&Info::default()), None);
-        assert_eq!(favorite_hint(&info), Some(TOGGLE));
-        let add = power_label(base, Some(ADD)).unwrap();
-        let pending = power_label(&add, favorite_hint(&info)).unwrap();
-        assert_eq!(pending, b"Turn Off   /   (Hold) Toggle favorite\0");
+        assert_eq!(favorite_hint(&info), Some(ADD));
+        let remove = power_label(base, Some(REMOVE)).unwrap();
+        let pending = power_label(&remove, favorite_hint(&info)).unwrap();
+        assert_eq!(pending, b"Turn Off   /   (Hold) Add to favorites\0");
         assert_eq!(power_label(&pending, favorite_hint(&info)), None);
         let confirmed = power_label(&pending, Some(REMOVE)).unwrap();
         assert_eq!(confirmed, b"Turn Off   /   (Hold) Remove from favorites\0");
