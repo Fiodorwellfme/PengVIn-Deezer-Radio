@@ -13,6 +13,10 @@ use std::{
     },
 };
 
+// +2 dB at the station input, calibrated against nine built-in music stations.
+// Fold 10^(2/20) into the S16 conversion. Keep peaks in float through RadioDSP.
+const INPUT_GAIN: f32 = 1.258_925_4;
+const PCM_SCALE: f32 = INPUT_GAIN / 32768.0;
 const FRAMES: usize = 256;
 const CAPACITY: usize = 16384; // two maximum capture callbacks
 const STRIDE: usize = FRAMES * size_of::<f32>();
@@ -112,8 +116,8 @@ impl Feed {
         for i in 0..FRAMES {
             let frame = self.frames[(start + i) % CAPACITY].load(Relaxed);
             valid &= (frame >> 32) == (epoch as u32 as u64);
-            out[0][i] = frame as i16 as f32 / 32768.;
-            out[1][i] = (frame >> 16) as i16 as f32 / 32768.;
+            out[0][i] = frame as i16 as f32 * PCM_SCALE;
+            out[1][i] = (frame >> 16) as i16 as f32 * PCM_SCALE;
         }
         if self
             .tail
@@ -213,6 +217,23 @@ mod tests {
     use crate::tests::{put, registry_services};
 
     #[test]
+    fn station_input_adds_two_db_without_clipping_full_scale_samples() {
+        let q = Feed::new();
+        let mut out = [[0.; FRAMES]; 2];
+        let signal = [0xff, 0x7f, 0x00, 0x80].repeat(FRAMES);
+        q.push(&signal, 0);
+        q.push(&signal, 0);
+        assert!(q.pull(&mut out));
+        for (channel, sample) in out.iter().zip([i16::MAX, i16::MIN]) {
+            let input = f64::from(sample) / 32768.0;
+            for &value in channel {
+                let db = 20.0 * (f64::from(value) / input).log10();
+                assert!((db - 2.0).abs() < 0.00001);
+            }
+        }
+    }
+
+    #[test]
     fn stereo_keeps_order_across_callbacks_and_flushes_on_pause() {
         let q = Feed::new();
         let mut out = [[0.; FRAMES]; 2];
@@ -221,7 +242,7 @@ mod tests {
         assert!(!q.pull(&mut out));
         q.push(&[0; FRAMES * 4], q.epoch.load(Acquire));
         assert!(q.pull(&mut out));
-        assert_eq!(out, [[0.5; FRAMES], [-1.; FRAMES]]);
+        assert_eq!(out, [[0.5 * INPUT_GAIN; FRAMES], [-INPUT_GAIN; FRAMES]]);
         q.clear();
         assert!(!q.pull(&mut out));
         q.push(&[0; FRAMES * 4], q.epoch.load(Acquire));
@@ -229,7 +250,7 @@ mod tests {
         assert!(q.pull(&mut out));
         assert_eq!(out, [[0.; FRAMES]; 2]);
         assert!(q.pull(&mut out));
-        assert_eq!(out, [[0.5; FRAMES], [-1.; FRAMES]]);
+        assert_eq!(out, [[0.5 * INPUT_GAIN; FRAMES], [-INPUT_GAIN; FRAMES]]);
         assert!(!q.pull(&mut out));
     }
     #[test]
@@ -254,7 +275,7 @@ mod tests {
             assert!(!PCM.pull(&mut out));
             capture();
             assert!(PCM.pull(&mut out));
-            assert_eq!(out[0][0], 123. / 32768.);
+            assert_eq!(out[0][0], 123. * PCM_SCALE);
             select(2, on);
             assert!(!PCM.pull(&mut out));
             select(0, 0);
@@ -268,7 +289,7 @@ mod tests {
             assert_eq!(q.push(&[0, i, 0, 0].repeat(FRAMES), 0), FRAMES);
         }
         assert!(q.pull(&mut out));
-        assert_eq!(out[0][0], 97. / 128.);
+        assert_eq!(out[0][0], 97. / 128. * INPUT_GAIN);
         assert_eq!(out[1][0], 0.);
     }
     #[test]
