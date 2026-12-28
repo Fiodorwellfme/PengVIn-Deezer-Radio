@@ -22,11 +22,55 @@ struct Worker {
 }
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 // The serial includes the MPRIS owner. Never show a late answer on another song.
-static ANSWER: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct Lookup {
+    answer: AtomicU64,
+    pending: AtomicU64,
+}
+static LOOKUP: Lookup = Lookup {
+    answer: AtomicU64::new(0),
+    pending: AtomicU64::new(0),
+};
+
+impl Lookup {
+    fn saved(&self, serial: u64) -> Option<bool> {
+        let value = self.answer.load(Ordering::Acquire);
+        (serial != 0 && value >> 1 == serial).then_some(value & 1 != 0)
+    }
+
+    fn needs_read(&self, serial: u64) -> bool {
+        serial != 0
+            && self.pending.load(Ordering::Acquire) != serial
+            && self.saved(serial).is_none()
+    }
+
+    fn finish(&self, serial: u64, toggle: bool, result: i32) {
+        // A failed inspection says nothing about a previously verified state.
+        // An unconfirmed press might have changed it. Re-read, never re-press.
+        match result {
+            0 | 1 => self
+                .answer
+                .store(serial << 1 | result as u64, Ordering::Release),
+            _ if toggle => self.answer.store(0, Ordering::Release),
+            _ => {}
+        }
+        self.clear_pending(serial);
+    }
+
+    fn clear_pending(&self, serial: u64) {
+        let _ = self
+            .pending
+            .compare_exchange(serial, 0, Ordering::Release, Ordering::Relaxed);
+    }
+}
 
 pub fn saved(serial: u64) -> Option<bool> {
-    let value = ANSWER.load(Ordering::Acquire);
-    (serial != 0 && value >> 1 == serial).then_some(value & 1 != 0)
+    LOOKUP.saved(serial)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn deezer_favourite_needs_read(serial: u64) -> bool {
+    LOOKUP.needs_read(serial)
 }
 
 unsafe extern "C" {
@@ -36,12 +80,7 @@ unsafe extern "C" {
 fn run(host: &Host, job: Job) {
     let result =
         unsafe { deezer_favourite(job.owner.as_ptr(), job.id.as_ptr(), i32::from(job.toggle)) };
-    let answer = match result {
-        1 => job.serial << 1 | 1,
-        0 => job.serial << 1,
-        _ => 0,
-    };
-    ANSWER.store(answer, Ordering::Release);
+    LOOKUP.finish(job.serial, job.toggle, result);
     if job.toggle {
         match result {
             1 => host.log(LogLevel::Info, "Deezer Radio: favourite added"),
@@ -107,8 +146,12 @@ pub unsafe extern "C" fn request(
                 serial,
                 toggle: toggle != 0,
             };
-            if worker.sender.try_send(job).is_err() && toggle != 0 {
-                host.log(LogLevel::Warn, "Deezer Radio: favourite worker busy");
+            LOOKUP.pending.store(serial, Ordering::Release);
+            if worker.sender.try_send(job).is_err() {
+                LOOKUP.clear_pending(serial);
+                if toggle != 0 {
+                    host.log(LogLevel::Warn, "Deezer Radio: favourite worker busy");
+                }
             }
         }
     });
@@ -118,5 +161,35 @@ pub fn shutdown() {
     if let Some(worker) = WORKER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         drop(worker.sender);
         let _ = worker.thread.join();
+        LOOKUP.answer.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_retry_unanswered_reads_for_the_current_track() {
+        let state = Lookup::default();
+        assert!(!state.needs_read(0));
+        state.finish(1, false, 1);
+        state.finish(1, false, -1);
+        assert_eq!(state.saved(1), Some(true));
+        assert_eq!(state.saved(2), None);
+        state.pending.store(3, Ordering::Release);
+        state.finish(2, false, -2);
+        assert!(
+            !state.needs_read(3),
+            "late completion cannot clear a newer request"
+        );
+        state.finish(3, false, -1);
+        assert!(state.needs_read(3));
+        state.finish(3, false, 0);
+        assert_eq!(state.saved(3), Some(false));
+        assert!(!state.needs_read(3));
+        state.finish(3, true, -1);
+        assert!(state.needs_read(3));
+        assert_eq!(state.saved(3), None);
     }
 }

@@ -172,8 +172,8 @@ fn format_action(s: &Services, widget: usize, incoming: usize) -> Option<()> {
     if s.u64(row + 0x190)? == 0 {
         bind_track(s, context, label, song, &info)?;
     }
-    let saved = favorite_state(&info)?;
-    let value = power_value(s, incoming, Some(saved))?;
+    let hint = favorite_hint(&info)?;
+    let value = power_value(s, incoming, Some(hint))?;
     if text(s, widget)? != value {
         // Use the original copying setter. The caller still sends its
         // normal dirty notification and the temporary buffer stays local.
@@ -343,7 +343,8 @@ fn clear_written(s: &Services, context: usize) {
 // draws both actions in its power row and handles device changes itself.
 const ADD: &[u8] = b"   /   (Hold) Add to favorites";
 const REMOVE: &[u8] = b"   /   (Hold) Remove from favorites";
-fn power_label(current: &[u8], saved: Option<bool>) -> Option<Vec<u8>> {
+const TOGGLE: &[u8] = b"   /   (Hold) Toggle favorite";
+fn power_label(current: &[u8], hint: Option<&[u8]>) -> Option<Vec<u8>> {
     // A different layout pass can receive the previous pass's decorated
     // label. Derive the base from the live row, independent of thread/slot.
     let current = current.strip_suffix(&[0])?;
@@ -351,14 +352,11 @@ fn power_label(current: &[u8], saved: Option<bool>) -> Option<Vec<u8>> {
     while let Some(label) = original
         .strip_suffix(ADD)
         .or_else(|| original.strip_suffix(REMOVE))
+        .or_else(|| original.strip_suffix(TOGGLE))
     {
         original = label;
     }
-    let suffix = match saved {
-        Some(true) => REMOVE,
-        Some(false) => ADD,
-        None => &[],
-    };
+    let suffix = hint.unwrap_or_default();
     if original.is_empty()
         || original.len() + suffix.len() >= 512
         || (current.len() == original.len() + suffix.len() && current.ends_with(suffix))
@@ -371,23 +369,23 @@ fn power_label(current: &[u8], saved: Option<bool>) -> Option<Vec<u8>> {
     value.push(0);
     Some(value)
 }
-fn power_value(s: &Services, at: usize, saved: Option<bool>) -> Option<Vec<u8>> {
+fn power_value(s: &Services, at: usize, hint: Option<&[u8]>) -> Option<Vec<u8>> {
     let mut label = [0; 128];
     // Read a short label in one host call, falling back at a page boundary.
     if s.bytes(at, &mut label).is_some()
         && let Some(n) = label.iter().position(|&b| b == 0)
     {
-        power_label(&label[..=n], saved)
+        power_label(&label[..=n], hint)
     } else {
-        power_label(&read_string(s, at)?, saved)
+        power_label(&read_string(s, at)?, hint)
     }
 }
-fn power_hint(s: &Services, context: usize, preview: bool, saved: Option<bool>) -> Option<()> {
+fn power_hint(s: &Services, context: usize, preview: bool, hint: Option<&[u8]>) -> Option<()> {
     let (index, picture) = crate::wheel::power(s, context)?;
     let widget = live(s, context, index, crate::wheel::POWER_TEXT)?;
     crate::input::power_picture(picture);
     HINT_WIDGET.store(if preview { widget } else { 0 }, Ordering::Release);
-    let value = power_value(s, s.ptr(widget + 0x190)?, saved)?;
+    let value = power_value(s, s.ptr(widget + 0x190)?, hint)?;
     s.call(0x22b8850, &[widget as u64, &TEXT as *const _ as u64])?;
     if live(s, context, index, crate::wheel::POWER_TEXT)? != widget {
         return None;
@@ -425,8 +423,8 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         return Some(());
     }
     let info = powered.then(|| UI.lock().unwrap_or_else(|e| e.into_inner()).info.clone());
-    let saved = info.as_ref().and_then(favorite_state);
-    let _ = power_hint(s, context, true, saved);
+    let hint = info.as_ref().and_then(favorite_hint);
+    let _ = power_hint(s, context, true, hint);
     bind(s, context, label, label, MEDIA, crate::service::utf8())?;
     // The native TEXT update already cleared RAW and bound localized OFF.
     // Writing any track here would replace that binding on every toggle.
@@ -437,11 +435,17 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
     }
     Some(())
 }
-fn favorite_state(info: &Info) -> Option<bool> {
-    if !crate::wheel::controls_active() {
+// Both callers have already validated the powered Deezer row. The
+// asynchronous player lookup decides the verb, never the row's visibility.
+fn favorite_hint(info: &Info) -> Option<&'static [u8]> {
+    if info.track_serial == 0 {
         return None;
     }
-    crate::favourite::saved(info.track_serial)
+    Some(match crate::favourite::saved(info.track_serial) {
+        Some(true) => REMOVE,
+        Some(false) => ADD,
+        None => TOGGLE,
+    })
 }
 fn bind_track(s: &Services, context: usize, label: usize, song: usize, info: &Info) -> Option<()> {
     let mut title = bounded(&info.title);
@@ -517,11 +521,30 @@ mod tests {
         true
     }
     #[test]
+    fn a_new_track_replaces_the_old_action_without_clearing_the_hold_prompt() {
+        let base = b"Turn Off\0";
+        let info = Info {
+            track_serial: 25,
+            ..Info::default()
+        };
+        assert_eq!(favorite_hint(&Info::default()), None);
+        assert_eq!(favorite_hint(&info), Some(TOGGLE));
+        let add = power_label(base, Some(ADD)).unwrap();
+        let pending = power_label(&add, favorite_hint(&info)).unwrap();
+        assert_eq!(pending, b"Turn Off   /   (Hold) Toggle favorite\0");
+        assert_eq!(power_label(&pending, favorite_hint(&info)), None);
+        let confirmed = power_label(&pending, Some(REMOVE)).unwrap();
+        assert_eq!(confirmed, b"Turn Off   /   (Hold) Remove from favorites\0");
+        assert_eq!(power_label(&pending, None).unwrap(), base);
+        assert_eq!(power_label(&confirmed, None).unwrap(), base);
+    }
+
+    #[test]
     fn first_detune_clears_station_text_without_overwriting_native_or_recycled_fields() {
         let base = b"Turn Off\0";
-        let add = power_label(base, Some(false)).unwrap();
-        assert_eq!(power_label(&add, Some(false)), None);
-        let remove = power_label(&add, Some(true)).unwrap();
+        let add = power_label(base, Some(ADD)).unwrap();
+        assert_eq!(power_label(&add, Some(ADD)), None);
+        let remove = power_label(&add, Some(REMOVE)).unwrap();
         assert_eq!(power_label(&remove, None).unwrap(), base);
         assert_eq!(power_label(b"Turn On\0", None), None);
         let _service = crate::service::TEST_LOCK
@@ -538,8 +561,8 @@ mod tests {
         put(hint + 0x80, &0x2c790e9cu32.to_le_bytes());
         put(hint + 0x134, &crate::wheel::POWER_TEXT.to_le_bytes());
         put(incoming, base);
-        assert_eq!(power_value(&s, incoming, Some(false)), Some(add));
-        assert_eq!(power_value(&s, incoming, Some(true)), Some(remove));
+        assert_eq!(power_value(&s, incoming, Some(ADD)), Some(add));
+        assert_eq!(power_value(&s, incoming, Some(REMOVE)), Some(remove));
         assert_eq!(format_action(&s, hint, incoming), None);
         let slots = context + 0x10000;
         put(context + 0x12e4, &11u32.to_le_bytes());

@@ -17,6 +17,8 @@
 #include <mutex>
 #include <thread>
 
+extern "C" bool deezer_favourite_needs_read(uint64_t serial);
+
 namespace {
 std::atomic<bool> claimed{};
 void text(char *out, size_t size, const std::string& source) {
@@ -91,7 +93,8 @@ struct sr_runtime {
                 try {
                     if (now>=retryAt && fresh(state,now)) {
                         if (!media) media=std::make_unique<Mpris>();
-                        if (media->changed() || now>=nextRead) {
+                        const bool poll=now>=nextRead;
+                        if (media->changed() || poll) {
                             nextRead=now+1000000000ull;
                             auto current=media->deezerOwner();
                             if (current!=owner) {
@@ -117,13 +120,15 @@ struct sr_runtime {
                             audio->update(mixState(effective,now));
                             audioStats=audio->service(pid);
                             status=audioStats.status;
-                            // Inspect only on a visible powered wheel, on track changes
-                            // and occasionally while held open for external library edits.
+                            // Recheck unanswered lookups on the normal player poll. Deezer's
+                            // accessible player can lag the MPRIS track change. Confirmed
+                            // tracks only need the slower refresh for external edits.
                             constexpr auto prompt=SR_FOCUSED|SR_SELECTED|SR_POWERED|SR_WHEEL;
                             if ((effective.flags&(prompt|SR_PAUSED))!=prompt) {
                                 inspected=0;
                             } else if (output.favourite && !track.id.empty() && owner==lastOwner &&
-                                       track.id==lastTrack && (serial!=inspected || now>=inspectAgain)) {
+                                       track.id==lastTrack && (serial!=inspected || now>=inspectAgain ||
+                                       (poll && deezer_favourite_needs_read(serial)))) {
                                 output.favourite(owner.c_str(),track.id.c_str(),serial,0);
                                 inspected=serial; inspectAgain=now+10000000000ull;
                             }
