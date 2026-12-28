@@ -35,7 +35,8 @@ pub const WHEEL: u32 = 1024;
 pub const RECEIVER_OFF: u32 = 2048;
 // UI power follows the selected game receiver, not the player's transport status.
 pub fn radio_on(flags: u32) -> bool {
-    flags & (VALID | SELECTED | POWERED) == VALID | SELECTED | POWERED
+    // Retuning briefly suspends audio even though the receiver stays on.
+    flags & RECEIVER_OFF == 0 && flags & (INTERIOR | POWERED) != 0
 }
 impl State {
     pub fn new() -> Self {

@@ -49,7 +49,10 @@ struct WrittenText {
 static WRITTEN: Mutex<[Option<WrittenText>; 3]> = Mutex::new([None, None, None]);
 pub fn publish(info: Option<Info>, flags: u32) {
     let mut ui = UI.lock().unwrap_or_else(|e| e.into_inner());
-    ui.powered = radio_on(flags);
+    // A missed script sample says nothing about the live receiver.
+    if flags & crate::backend::VALID != 0 {
+        ui.powered = radio_on(flags);
+    }
     if let Some(info) = info {
         ui.info = info;
     }
@@ -165,11 +168,16 @@ fn bind(
     if original.as_slice() == value {
         return Some(());
     }
+    // Selecting TEXT can synchronously clear the previous RAW value. Finish
+    // the write in this layout pass, but refuse a newly populated native field.
     s.call(0x22b8850, &[widget as u64, &TEXT as *const _ as u64])?;
     if live(s, context, index, expected)? != widget
         || !writable(&text(s, live(s, context, label, MEDIA)?)?)
-        || text(s, widget)? != original
     {
+        return None;
+    }
+    let current = text(s, widget)?;
+    if current != original && current != [0] {
         return None;
     }
     s.call(0xb84d20, &[widget as u64, value.as_ptr() as u64])?;
@@ -312,7 +320,7 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
         return Some(());
     }
     let (info, powered) = {
-        let ui = UI.try_lock().ok()?;
+        let ui = UI.lock().unwrap_or_else(|e| e.into_inner());
         (ui.info.clone(), ui.powered)
     };
     let saved = if powered && crate::wheel::controls_active() {
@@ -397,8 +405,11 @@ mod tests {
                 raw(args[0] as usize, value);
                 WRITES.with(|w| w.borrow_mut().push(args[0] as usize));
             }
-            // While powered off the native track binding stays unchanged.
-            0x22b8850 => assert!(matches!(unsafe { *(args[1] as *const u32) }, TEXT | RAW)),
+            0x22b8850 => match unsafe { *(args[1] as *const u32) } {
+                TEXT => raw(args[0] as usize, b"\0"),
+                RAW => {}
+                _ => panic!("unexpected text property"),
+            },
             _ => panic!("unexpected title call {at:x}"),
         }
         true
@@ -483,8 +494,11 @@ mod tests {
         let mut info = Info::default();
         info.title[..6].copy_from_slice(b"Track\0");
         info.artist[..7].copy_from_slice(b"Artist\0");
-        let on = crate::backend::VALID | crate::backend::SELECTED | crate::backend::POWERED;
-        let off = on & !crate::backend::POWERED;
+        let on = crate::backend::VALID
+            | crate::backend::SELECTED
+            | crate::backend::POWERED
+            | crate::backend::INTERIOR;
+        let off = (on & !crate::backend::POWERED) | crate::backend::RECEIVER_OFF;
         publish(Some(info.clone()), off);
         raw(label, b"OFF\0");
         raw(song, b"\0");
@@ -497,6 +511,11 @@ mod tests {
         publish(Some(info.clone()), on);
         refresh(&s, context).unwrap();
         assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
+        for flags in [0, on & !crate::backend::POWERED] {
+            publish(None, flags);
+            refresh(&s, context).unwrap();
+            assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
+        }
         // Power changes must take effect even if the backend snapshot is busy.
         publish(None, off);
         refresh(&s, context).unwrap();
