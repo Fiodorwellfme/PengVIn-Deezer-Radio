@@ -15,8 +15,9 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The pinned host table, valid until after `shutdown` returns.
 static STARTUP: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+static WATCHES: std::sync::Mutex<Option<crate::track::Watches>> = std::sync::Mutex::new(None);
+/// The pinned host table, valid until after `shutdown` returns.
 static API: AtomicUsize = AtomicUsize::new(0);
 /// The 2.5 listeners the mod published during initialization.
 static LISTENERS: OnceLock<Callbacks> = OnceLock::new();
@@ -379,6 +380,7 @@ unsafe extern "C" fn on_gamepad(
     crate::filter_buttons(&mut pad.buttons)
 }
 unsafe extern "C" fn shutdown(_: usize) {
+    WATCHES.lock().unwrap_or_else(|e| e.into_inner()).take();
     crate::desktop::handoff();
     if let Some(stop) = LISTENERS.get().and_then(|l| l.shutdown) {
         stop();
@@ -409,6 +411,13 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
         return false;
     }
     let a: &'static HostApi = unsafe { &*ptr::from_ref(host.raw()) };
+    let Some(watches) = crate::track::Watches::install(a.native_watch) else {
+        host.log(
+            LogLevel::Error,
+            "Deezer Radio: native song and artist watches unavailable",
+        );
+        return false;
+    };
     API.store(ptr::from_ref(a) as usize, Ordering::Release);
     let data = unsafe { std::slice::from_raw_parts(a.data_dir.data, a.data_dir.len) };
     let Ok(data) = CString::new(data) else {
@@ -491,6 +500,7 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
         API.store(0, Ordering::Release);
         return false;
     }
+    *WATCHES.lock().unwrap_or_else(|e| e.into_inner()) = Some(watches);
     let _ = LISTENERS.set(Callbacks {
         tick: listeners.tick,
         shutdown: listeners.shutdown,

@@ -31,24 +31,40 @@ struct DisplayTable {
     rows: &'static DisplayRow,
     count: u16,
 }
-static DEEZER: DisplayTable = DisplayTable {
-    reserved: 0,
-    rows: &DisplayRow {
+const fn row(artwork: u64) -> DisplayRow {
+    DisplayRow {
         station: STATION_KEY,
         label: STATION_KEY,
-        artwork: 0, // supplied separately by the native texture API
+        artwork,
         flags: 0,
         padding: 0,
-    },
-    count: 1,
-};
+    }
+}
+const fn table(rows: &'static DisplayRow) -> DisplayTable {
+    DisplayTable {
+        reserved: 0,
+        rows,
+        count: 1,
+    }
+}
+// A temporarily unavailable texture allocator must not suppress the station
+// or its caption. Each native lookup sees a complete immutable record.
+static PENDING: DisplayTable = table(&row(0));
+static DEEZER: OnceLock<DisplayTable> = OnceLock::new();
+pub fn image_key() -> Option<u64> {
+    DEEZER.get().map(|t| t.rows.artwork)
+}
+pub fn register_image(key: u64) {
+    static ROW: OnceLock<DisplayRow> = OnceLock::new();
+    DEEZER.get_or_init(|| table(ROW.get_or_init(|| row(key))));
+}
 // At +7 the title has loaded the manager into RAX. The remaining code
 // only reads the table at +8 and count at +16. Redirect just this one
 // lookup to immutable storage without touching the shared registry.
 unsafe extern "win64" fn display_table(regs: *mut pengvin_mod::Regs) {
     let regs = unsafe { &mut *regs };
     if regs.rcx as u32 == STATION_KEY {
-        regs.rax = std::ptr::addr_of!(DEEZER) as u64;
+        regs.rax = std::ptr::from_ref(DEEZER.get().unwrap_or(&PENDING)) as u64;
     }
 }
 // The localized plain-text object in this title has a vtable and a
@@ -60,9 +76,9 @@ pub(crate) const GET_TEXT_CODE: &[u8] = &[
     0x48, 0x8b, 0x41, 0x08, 0xc5, 0xf8, 0x57, 0xc0, 0x49, 0x89, 0x40, 0x18,
 ];
 #[repr(C)]
-struct Text {
-    vtable: usize,
-    text: usize,
+pub(crate) struct Text {
+    pub vtable: usize,
+    pub text: usize,
 }
 static LABEL: OnceLock<Text> = OnceLock::new();
 pub fn validate(s: &Services) -> bool {
@@ -99,7 +115,7 @@ unsafe extern "win64" fn localized_name(regs: *mut Regs) {
         });
         std::ptr::from_ref(label) as u64
     } else {
-        0
+        crate::track::localized(regs.rdx as u32)
     };
 }
 
@@ -120,12 +136,18 @@ mod tests {
         assert_eq!(r.rax, 123);
         unsafe { localized_name(&mut r) };
         assert_eq!(r.rax, 0);
+        assert_eq!(PENDING.rows.label, STATION_KEY);
+        assert_eq!(PENDING.rows.artwork, 0);
+        let key = 0x5056545800000001;
+        register_image(key);
+        let table = DEEZER.get().unwrap();
+        assert_eq!(table.rows.artwork, key);
         r.rcx = STATION_KEY as u64;
         unsafe { display_table(&mut r) };
-        assert_eq!(r.rax, std::ptr::addr_of!(DEEZER) as u64);
-        assert_eq!(DEEZER.count, 1);
-        assert_eq!(DEEZER.rows.station, STATION_KEY);
-        assert_eq!(DEEZER.rows.label, STATION_KEY);
+        assert_eq!(r.rax, std::ptr::from_ref(table) as u64);
+        assert_eq!(table.count, 1);
+        assert_eq!(table.rows.station, STATION_KEY);
+        assert_eq!(table.rows.label, STATION_KEY);
         assert_eq!(r.rdx, crate::title::WKTT_KEY as u64);
     }
 }

@@ -15,6 +15,7 @@ use std::{
 };
 const MEDIA: u32 = 0xf73ec61a;
 const SONG: u32 = 0x9809dd82;
+#[cfg(test)]
 const ARTIST: u32 = 0x9cd9cb41;
 const TEXT: u32 = 0xb5a7cd47;
 const RAW: u32 = 0x6844ca32;
@@ -27,36 +28,30 @@ const TRACK_ON: u32 = 0x8a804fc8;
 struct Ui {
     powered: bool,
     info: Info,
+    hint: Option<&'static [u8]>,
 }
-static UI: Mutex<Ui> = Mutex::new(Ui {
-    powered: false,
-    info: Info {
-        size: 0,
-        abi: 0,
-        title: [0; 512],
-        artist: [0; 512],
-        status: [0; 256],
-        captured: 0,
-        rendered: 0,
-        underruns: 0,
-        overruns: 0,
-        routed: 0,
-        playing: 0,
-        artwork_revision: 0,
-        track_serial: 0,
-    },
-});
+impl Ui {
+    // The last verb is only presentation. Never copy a saved result to a
+    // new track or use this hint to decide what action to send to Deezer.
+    fn update_hint(&mut self, serial: u64, confirmed: Option<bool>) {
+        self.hint = match (serial, confirmed) {
+            (0, _) => None,
+            (_, Some(true)) => Some(REMOVE),
+            (_, Some(false)) => Some(ADD),
+            (_, None) => self.hint.or(Some(ADD)),
+        };
+    }
+}
+static UI: std::sync::LazyLock<Mutex<Ui>> = std::sync::LazyLock::new(Default::default);
+pub fn track_text(field: usize) -> [u8; 512] {
+    let ui = UI.lock().unwrap_or_else(|e| e.into_inner());
+    if field == 0 {
+        ui.info.title
+    } else {
+        ui.info.artist
+    }
+}
 thread_local! { static SETTING:Cell<bool>=const {Cell::new(false)}; }
-struct WrittenText {
-    context: usize,
-    slots: usize,
-    index: usize,
-    widget: usize,
-    value: Vec<u8>,
-}
-// A different layout worker may handle detuning. Release this lock before
-// any calls into the title.
-static WRITTEN: Mutex<[Option<WrittenText>; 2]> = Mutex::new([None, None]);
 static HINT_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 static HINT_WIDGET: AtomicUsize = AtomicUsize::new(0);
 pub fn publish(info: Option<Info>, flags: u32) {
@@ -66,6 +61,10 @@ pub fn publish(info: Option<Info>, flags: u32) {
         ui.powered = radio_on(flags);
     }
     if let Some(info) = info {
+        ui.update_hint(
+            info.track_serial,
+            crate::favourite::saved(info.track_serial),
+        );
         ui.info = info;
     }
 }
@@ -130,8 +129,8 @@ fn skip_write(check: impl FnOnce(&Services) -> bool + std::panic::UnwindSafe) ->
     u64::from(preserve.unwrap_or(false))
 }
 // The native formatter publishes the new power action after applying the
-// track style but can draw it before the layout pass. Complete the matching
-// track and hold action here so the first powered frame is already usable.
+// track style but can draw it before the layout pass. Include the hold action
+// here so the first powered frame is already usable.
 unsafe extern "win64" fn before_formatted_text(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     let widget = regs.rcx as usize;
@@ -161,11 +160,7 @@ fn format_action(s: &Services, widget: usize, incoming: usize) -> Option<()> {
     {
         return None;
     }
-    let info = UI.lock().unwrap_or_else(|e| e.into_inner()).info.clone();
-    if s.u64(row + 0x190)? == 0 {
-        bind_track(s, context, label, song, &info)?;
-    }
-    let hint = favorite_hint(&info)?;
+    let hint = UI.lock().unwrap_or_else(|e| e.into_inner()).hint?;
     let value = power_value(s, incoming, Some(hint))?;
     if text(s, widget)? != value {
         // Use the original copying setter. The caller still sends its
@@ -215,78 +210,6 @@ fn live(s: &Services, context: usize, index: usize, expected: u32) -> Option<usi
     }
     let widget = s.ptr(slots + index * 8)?;
     (name(s, widget)? == expected && s.u32(widget + 0x130)? as usize == index).then_some(widget)
-}
-fn bounded(value: &[u8]) -> Vec<u8> {
-    let end = value.iter().position(|b| *b == 0).unwrap_or(value.len());
-    let mut end = end.min(191);
-    while end > 0 && end < value.len() && value[end] & 0xc0 == 0x80 {
-        end -= 1
-    }
-    let mut v = value[..end].to_vec();
-    v.push(0);
-    v
-}
-fn bind(
-    s: &Services,
-    context: usize,
-    label: usize,
-    index: usize,
-    expected: u32,
-    value: &[u8],
-) -> Option<()> {
-    let widget = live(s, context, index, expected)?;
-    let original = text(s, widget)?;
-    if original.as_slice() == value {
-        return Some(());
-    }
-    // Selecting TEXT can synchronously clear the previous RAW value. Finish
-    // the write in this layout pass, but refuse a newly populated native field.
-    s.call(0x22b8850, &[widget as u64, &TEXT as *const _ as u64])?;
-    if live(s, context, index, expected)? != widget
-        || !ours(&text(s, live(s, context, label, MEDIA)?)?)
-    {
-        return None;
-    }
-    let current = text(s, widget)?;
-    if current != original && current != [0] {
-        return None;
-    }
-    s.call(0xb84d20, &[widget as u64, value.as_ptr() as u64])?;
-    if live(s, context, index, expected)? != widget {
-        return None;
-    }
-    let field = [SONG, ARTIST].iter().position(|n| *n == expected)?;
-    let (slots, _) = registry(s, context)?;
-    WRITTEN.lock().unwrap_or_else(|e| e.into_inner())[field] = Some(WrittenText {
-        context,
-        slots,
-        index,
-        widget,
-        value: value.to_vec(),
-    });
-    s.call(0x22b8850, &[widget as u64, &RAW as *const _ as u64])?;
-    Some(())
-}
-fn clear_written(s: &Services, context: usize) {
-    let written = std::mem::take(&mut *WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
-    for (entry, expected) in written.into_iter().zip([SONG, ARTIST]) {
-        let Some(entry) = entry else { continue };
-        // Only clear our own track data in the same live widgets.
-        if entry.context != context
-            || registry(s, context).map(|r| r.0) != Some(entry.slots)
-            || live(s, context, entry.index, expected) != Some(entry.widget)
-            || text(s, entry.widget).as_deref() != Some(entry.value.as_slice())
-        {
-            continue;
-        }
-        let value = b" \0";
-        if s.call(0xb84d20, &[entry.widget as u64, value.as_ptr() as u64])
-            .is_some()
-            && live(s, context, entry.index, expected) == Some(entry.widget)
-        {
-            let _ = s.call(0x22b8850, &[entry.widget as u64, &RAW as *const _ as u64]);
-        }
-    }
 }
 // Keep the title's own live glyph and localized tap label. The title
 // draws both actions in its power row and handles device changes itself.
@@ -359,51 +282,20 @@ fn refresh(s: &Services, context: usize) -> Option<()> {
     crate::wheel::set_wheel_power(powered);
     // The game publishes the station name before the carousel moves.
     // It owns MEDIA throughout, including while the radio is off.
-    crate::wheel::update(s, context);
-    let label = fields[0]?;
-    let preview = ours(&text(s, live(s, context, label, MEDIA)?)?);
+    let label = live(s, context, fields[0]?, MEDIA)?;
+    let preview = ours(&text(s, label)?);
+    crate::wheel::focus(s, context, label, preview);
     if !preview {
         let _ = power_hint(s, context, false, None);
-        clear_written(s, context);
         return Some(());
     }
-    let info = powered.then(|| UI.lock().unwrap_or_else(|e| e.into_inner()).info.clone());
-    let hint = info.as_ref().and_then(favorite_hint);
+    let hint = if powered {
+        UI.lock().unwrap_or_else(|e| e.into_inner()).hint
+    } else {
+        None
+    };
     let _ = power_hint(s, context, true, hint);
-    // The native TEXT update already cleared RAW and bound localized OFF.
-    // Writing any track here would replace that binding on every toggle.
-    let Some(info) = info else { return Some(()) };
-    bind_track(s, context, label, song, &info)?;
-    if let Some(artist) = fields[2] {
-        bind(s, context, label, artist, ARTIST, b" \0")?;
-    }
     Some(())
-}
-// Both callers have already validated the powered Deezer row. The
-// asynchronous player lookup decides the verb, never the row's visibility.
-fn favorite_hint(info: &Info) -> Option<&'static [u8]> {
-    if info.track_serial == 0 {
-        return None;
-    }
-    Some(match crate::favourite::saved(info.track_serial) {
-        Some(true) => REMOVE,
-        Some(false) | None => ADD,
-    })
-}
-fn bind_track(s: &Services, context: usize, label: usize, song: usize, info: &Info) -> Option<()> {
-    let mut title = bounded(&info.title);
-    let artist = bounded(&info.artist);
-    // The silent station template collapses the separate artist row.
-    if artist[0] != 0 {
-        title.pop();
-        if !title.is_empty() {
-            title.extend_from_slice(b" - ");
-        }
-        title.extend_from_slice(&artist);
-        title = bounded(&title);
-    }
-    let title = if title == [0] { b" \0".to_vec() } else { title };
-    bind(s, context, label, song, SONG, &title)
 }
 unsafe extern "win64" fn layout(regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
@@ -464,22 +356,26 @@ mod tests {
         true
     }
     #[test]
-    fn a_new_track_replaces_the_old_action_without_clearing_the_hold_prompt() {
+    fn pending_tracks_keep_the_last_verb_without_rewriting_the_prompt() {
+        let mut ui = Ui::default();
         let base = b"Turn Off\0";
-        let info = Info {
-            track_serial: 25,
-            ..Info::default()
-        };
-        assert_eq!(favorite_hint(&Info::default()), None);
-        assert_eq!(favorite_hint(&info), Some(ADD));
-        let remove = power_label(base, Some(REMOVE)).unwrap();
-        let pending = power_label(&remove, favorite_hint(&info)).unwrap();
-        assert_eq!(pending, b"Turn Off   /   (Hold) Add to favorites\0");
-        assert_eq!(power_label(&pending, favorite_hint(&info)), None);
-        let confirmed = power_label(&pending, Some(REMOVE)).unwrap();
-        assert_eq!(confirmed, b"Turn Off   /   (Hold) Remove from favorites\0");
-        assert_eq!(power_label(&pending, None).unwrap(), base);
-        assert_eq!(power_label(&confirmed, None).unwrap(), base);
+        ui.update_hint(1, None);
+        assert_eq!(ui.hint, Some(ADD));
+        let add = power_label(base, ui.hint).unwrap();
+        ui.update_hint(1, Some(false));
+        ui.update_hint(2, None);
+        assert_eq!(power_label(&add, ui.hint), None);
+        ui.update_hint(2, Some(true));
+        let remove = power_label(&add, ui.hint).unwrap();
+        assert_eq!(remove, b"Turn Off   /   (Hold) Remove from favorites\0");
+        for (serial, state) in [(3, None), (3, Some(true)), (4, None), (5, None)] {
+            ui.update_hint(serial, state);
+            assert_eq!(power_label(&remove, ui.hint), None);
+        }
+        ui.update_hint(5, Some(false));
+        assert_eq!(power_label(&remove, ui.hint), Some(add));
+        ui.update_hint(0, None);
+        assert_eq!(ui.hint, None);
     }
 
     #[test]
@@ -538,59 +434,11 @@ mod tests {
             put(slots + (i + 8) * 8, &(w as u64).to_le_bytes());
         }
         raw(hint, b"Turn On\0");
-        let nodes: [usize; 5] = std::array::from_fn(|i| context + 0x30000 + i * 0x1000);
-        for (i, (&widget, (class, name))) in nodes
-            .iter()
-            .zip([
-                (0x631b060usize, 0x01d5b133u32),
-                (0x6311690, 0x36f95c45),
-                (0x6310470, 1),
-                (0x6310470, 0x9b7884f6),
-                (0x619dba0, 0xfdfa48e7),
-            ])
-            .enumerate()
-        {
-            put(widget, &[0; 0x220]);
-            put(widget, &((s.host.base + class) as u64).to_le_bytes());
-            put(widget + 0x80, &0x2c790e9cu32.to_le_bytes());
-            put(widget + 0x130, &((i + 3) as u32).to_le_bytes());
-            put(widget + 0x134, &name.to_le_bytes());
-            put(slots + (i + 3) * 8, &(widget as u64).to_le_bytes());
-        }
-        let [list, viewport, cell, content, image] = nodes;
-        for (child, parent) in [
-            (image, content),
-            (content, cell),
-            (cell, list),
-            (list, viewport),
-        ] {
-            put(child + 0x70, &(parent as u64).to_le_bytes());
-        }
-        put(list + 0x1c4, &25u32.to_le_bytes());
-        for (widget, rect) in [
-            (context + 0x18, [3840f32, 2160., 0., 0.]),
-            (viewport, [1224., 232., 1308., 64.]),
-            (list, [6184., 232., 1060., 64.]),
-            (content, [216., 216., 2060., 72.]),
-        ] {
-            put(
-                widget + 0x118,
-                &rect
-                    .into_iter()
-                    .flat_map(f32::to_le_bytes)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        let select = |ours| {
-            put(
-                list + 0x120,
-                &(if ours { 1060f32 } else { 812f32 }).to_le_bytes(),
-            )
-        };
         let [label, song, artist] = fields;
-        let mut info = Info::default();
-        info.title[..6].copy_from_slice(b"Track\0");
-        info.artist[..7].copy_from_slice(b"Artist\0");
+        let info = Info {
+            track_serial: 25,
+            ..Info::default()
+        };
         let on = crate::backend::VALID
             | crate::backend::SELECTED
             | crate::backend::POWERED
@@ -616,7 +464,6 @@ mod tests {
         raw(song, b"\0");
         raw(artist, b"\0");
         refresh(&s, context).unwrap();
-        assert_eq!(crate::wheel::update(&s, context), Some(true));
         assert_eq!(text(&s, label).unwrap(), b"Deezer Radio\0");
         assert_eq!(text(&s, song).unwrap(), b"\0");
         assert_eq!(text(&s, artist).unwrap(), b"\0");
@@ -627,100 +474,31 @@ mod tests {
         assert_eq!(format_action(&s, hint, incoming), None);
         native_power(true);
         put(song + 0x190, &0u64.to_le_bytes());
-        // Before the next layout, even with no favorite result yet.
-        let _ = format_action(&s, hint, incoming);
-        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
-        refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
-        for flags in [0, on & !crate::backend::POWERED] {
+        // Only the hold action belongs to the mod. Song, artist and the
+        // powered-off label stay under the script's control at all times.
+        raw(song, b"Native track\0");
+        raw(artist, b"Native artist\0");
+        format_action(&s, hint, incoming).unwrap();
+        assert_eq!(
+            text(&s, hint).unwrap(),
+            power_label(base, Some(ADD)).unwrap()
+        );
+        for flags in [on, 0, off, on] {
             publish(None, flags);
             refresh(&s, context).unwrap();
-            assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
+            assert_eq!(text(&s, song).unwrap(), b"Native track\0");
+            assert_eq!(text(&s, artist).unwrap(), b"Native artist\0");
         }
-        // The script and layout can observe a toggle in different frames.
-        WRITES.with(|w| w.borrow_mut().clear());
-        publish(None, off);
-        refresh(&s, context).unwrap();
-        assert_eq!(text(&s, label).unwrap(), b"Deezer Radio\0");
-        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
         native_power(false);
         refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b"\0");
         assert_eq!(s.u32(song + 0x198), Some(0x2ba428de));
-        WRITES.with(|w| assert!(w.borrow().is_empty()));
-        publish(None, on);
-        native_power(true);
-        refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b"Track - Artist\0");
-        publish(None, off);
-        native_power(false);
-        refresh(&s, context).unwrap();
-        // A switch changes the native caption independently of the OFF row.
-        raw(label, b"WKTT\0");
-        refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b"\0");
-        assert_eq!(text(&s, label).unwrap(), b"WKTT\0");
-        select(false);
-        WRITES.with(|w| w.borrow_mut().clear());
-        refresh(&s, context).unwrap();
-        WRITES.with(|w| assert!(w.borrow().is_empty(), "cleanup runs only once"));
-
-        // A new title published while Deezer Radio remains selected must also clear.
-        raw(label, crate::service::utf8());
-        refresh(&s, context).unwrap();
-        select(true);
-        info.title[..6].copy_from_slice(b"Other\0");
-        publish(Some(info), on);
-        native_power(true);
-        refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b"Other - Artist\0");
-        // A native station label can arrive before the tile finishes moving.
+        assert_eq!(text(&s, hint).unwrap(), base);
         raw(label, b"Worldwide FM\0");
+        native_power(true);
         refresh(&s, context).unwrap();
-        assert_eq!(
-            text(&s, label).unwrap(),
-            b"Worldwide FM\0",
-            "never replace the incoming caption"
-        );
-        select(false);
-        raw(artist, b"Native artist\0");
-        refresh(&s, context).unwrap();
-        assert!(
-            text(&s, song)
-                .unwrap()
-                .iter()
-                .all(|c| *c == 0 || *c == b' ')
-        );
-        assert_eq!(text(&s, artist).unwrap(), b"Native artist\0");
         assert_eq!(text(&s, label).unwrap(), b"Worldwide FM\0");
-
-        select(true);
-        raw(label, b"Deezer Radio\0");
-        refresh(&s, context).unwrap();
-        select(false);
-        raw(label, b"WKTT\0");
-        raw(song, b"Native track\0");
-        refresh(&s, context).unwrap();
-        assert_eq!(text(&s, song).unwrap(), b"Native track\0");
-
-        select(true);
-        raw(label, b"Deezer Radio\0");
-        refresh(&s, context).unwrap();
-        WRITES.with(|w| assert!(!w.borrow().contains(&label)));
-        let recycled = song + 0x5000;
-        let mut bytes = [0; 0x400];
-        s.bytes(song, &mut bytes).unwrap();
-        put(recycled, &bytes);
-        raw(recycled, b"Other - Artist\0");
-        put(slots + 8, &(recycled as u64).to_le_bytes());
-        select(false);
-        raw(label, b"WKTT\0");
-        refresh(&s, context).unwrap();
-        assert_eq!(
-            text(&s, recycled).unwrap(),
-            b"Other - Artist\0",
-            "recycled field is not ours even with identical text"
-        );
+        assert_eq!(text(&s, hint).unwrap(), base);
+        WRITES.with(|w| assert!(w.borrow().iter().all(|&at| at == hint)));
     }
 
     #[test]

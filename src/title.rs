@@ -571,8 +571,6 @@ impl Title {
         self.manager = manager;
         self.total = new_total;
         self.unlocked = new_unlocked;
-        // Other mods' stations are drawn as untextured wheel tiles too; ours follows theirs.
-        crate::wheel::set_station_ordinal(total - STOCK_COUNT);
         HOOK_GATE.store(1, Ordering::Release);
         s.host.log(&format!(
             "Deezer Radio: radio station added after {unlocked} unlocked stations; all {total} existing stations retained"

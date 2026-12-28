@@ -100,11 +100,13 @@ With Deezer volume normalization enabled, a fixed −7 dB adjustment brings a no
 | Hold A for 300 ms | Add or remove the current track from favorites |
 | Keyboard | Tap or hold the radio power key shown in the wheel for the same two actions |
 
+The hold prompt keeps its last wording during track changes until Deezer confirms the current track’s favorite status. It starts with Add if no status has been confirmed. A hold started on one track cannot change the next track’s favorites.
+
 Leaving a vehicle with its engine running keeps the radio audible from the vehicle, with directional sound, muffling and distance attenuation.
 
 ## Native artwork
 
-The mod registers a private 256 × 256 native image before the wheel opens. The wheel draws the station logo or the current album cover using the same image key. The host releases it when the mod closes. No title textures, downloaded covers, music, or title files are included.
+The mod registers a private 256 × 256 native image before the wheel opens. The station display record supplies the same image key for the logo and cover. The game reads the song and artist from its vehicle radio queries and renders them on separate lines. The game also supplies the localized OFF label. The host releases it when the mod closes. No title textures, downloaded covers, music, or title files are included.
 
 ## License and credits
 

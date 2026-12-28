@@ -12,6 +12,7 @@ mod receiver;
 mod service;
 mod station_label;
 mod title;
+mod track;
 mod wheel;
 use backend::*;
 use pengvin_mod::{
@@ -269,6 +270,13 @@ fn run_tick(player: bool) {
             i.close();
         }
         return;
+    }
+    if !wheel::prepare_image(s) {
+        static REPORT: OnceLock<()> = OnceLock::new();
+        REPORT.get_or_init(|| {
+            s.host
+                .log("Deezer Radio: native image unavailable, retrying on the script thread")
+        });
     }
     match c.title.register(s) {
         Ok(false) => return,
