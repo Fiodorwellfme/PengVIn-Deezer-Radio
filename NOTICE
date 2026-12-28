@@ -1,0 +1,28 @@
+Deezer Radio is a local GPL-3.0-or-later adaptation of Nubston Radio Manager 0.2.7
+by Cornelius Nubston, community source 5282c034f584c458765d5747e4b97140d72ee366.
+The original installation is not required. This mod is not affiliated with Deezer.
+
+# Notices
+
+Nubston Radio Manager is by Cornelius Nubston and is licensed under the GPL-3.0-or-later
+(`LICENSE`).
+
+## Spotify Radio
+
+The mod is a derivative of the Spotify Radio mod for PengVIn, which is the native Linux adapter
+and backend from LARP-SpotifyRadio source commit `21629736fa5b02dc9c4e001efc9fedbe14d8e981`
+(GPL-3.0-or-later). Alex Guale Muñoz created the original Spotify Radio project:
+<https://github.com/alexguale0508/LARP-SpotifyRadio>.
+
+The shared spatial processing and personal-radio headers in `shared/` come from that project.
+
+The native PengVIn SDK is MIT licensed. The vendored ABI 2.5 SDK is from PengVIn
+commit 4ed43c452ed2ca686fdfc320ee54261291de18fc (see vendor/legacy-sdk/LICENSE).
+
+## Native cover edition
+
+This standalone package includes the PengVIn native mod SDK from
+https://git.pengvin.dev/pengvin/pengvin at commit
+ad7679b936fd80a45eabba36795071a4c41b7489 (MIT, see vendor/pengvin-mod/LICENSE).
+The SDK manifest has been adapted for standalone builds. Its Rust sources and
+C header are unchanged.

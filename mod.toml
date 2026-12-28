@@ -1,0 +1,8 @@
+name = "Deezer Radio"
+version = "0.1.0"
+author = "Local adaptation of Cornelius Nubston's Radio Manager"
+description = "Tune in to your Deezer Flatpak through the vehicle radio."
+library = "libdeezer_radio.so"
+abi = "1.4"
+network = true
+enabled = false
