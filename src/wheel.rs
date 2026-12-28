@@ -165,6 +165,7 @@ struct Tile {
     clip: Rect,
     pitch: f32,
     image: usize,
+    twin: Option<usize>,
     resting_x: f32,
     selected: bool,
     visible: bool,
@@ -242,7 +243,18 @@ fn tile(s: &Services, r: &Registry, ordinal: usize) -> Option<Tile> {
     let scroll = Rect::read(s, list)?;
     let root = Rect::read(s, r.context + 0x18)?;
     let mut empty = Vec::new();
-    let mut bound = None;
+    let mut bound: Option<(Rect, usize)> = None;
+    let pitch = (scroll.w - clip.w) / (cells - 5) as f32;
+    let period = pitch * (cells - 2) as f32;
+    let twins = |a: Rect, b: Rect| {
+        pitch >= a.w
+            && a.w > 0.
+            && a.h > 0.
+            && ((a.x - b.x).abs() - period).abs() < 0.5
+            && (a.y - b.y).abs() < 0.5
+            && (a.w - b.w).abs() < 0.5
+            && (a.h - b.h).abs() < 0.5
+    };
     for index in &r.images {
         let w = widget(s, r, *index, IMAGE, 0xfdfa48e7)?;
         // During rotation another cell can be blank. Prefer our actual
@@ -261,8 +273,14 @@ fn tile(s: &Services, r: &Registry, ordinal: usize) -> Option<Tile> {
             continue;
         }
         let entry = (Rect::read(s, content)?, w);
-        if (active == COVER || requested == COVER) && bound.replace(entry).is_some() {
-            return None;
+        if active == COVER || requested == COVER {
+            if let Some((other, _)) = bound {
+                if !twins(entry.0, other) {
+                    return None;
+                }
+            } else {
+                bound = Some(entry);
+            }
         }
         empty.push(entry);
     }
@@ -279,31 +297,48 @@ fn tile(s: &Services, r: &Registry, ordinal: usize) -> Option<Tile> {
     } else {
         None
     };
-    let (at, image) = bound.or(retained).or_else(|| {
+    let (mut at, mut image) = bound.or(retained).or_else(|| {
         // Added stations initially appear in registration order.
         empty.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
         empty.get(ordinal).copied()
     })?;
-    if empty
-        .iter()
-        .filter(|(other, ..)| (other.x - at.x).abs() < 0.5)
-        .count()
-        > 1
-    {
-        return None;
+    // Two extra cells duplicate the ends of the circular list. The incoming
+    // image can already be visible while the outgoing one is still bound.
+    // Only pair live cells exactly one complete station list apart.
+    let mut twin = None;
+    for &(other, w) in &empty {
+        if w == image {
+            continue;
+        }
+        if (other.x - at.x).abs() < 0.5 {
+            return None;
+        }
+        if twins(other, at) && twin.replace((other, w)).is_some() {
+            return None;
+        }
     }
+    let twin = twin.map(|(other, w)| {
+        // Focus follows the instance nearest the viewport centre.
+        let distance =
+            |r: Rect| (r.x + scroll.x - clip.x + r.w * 0.5 - (clip.x + clip.w * 0.5)).abs();
+        if distance(other) < distance(at) {
+            at = other;
+            std::mem::replace(&mut image, w)
+        } else {
+            w
+        }
+    });
     let mut rect = at;
     // Children retain their layout origin while the carousel scrolls its list.
     rect.x += scroll.x - clip.x;
     rect.y += scroll.y - clip.y;
-    // The list includes one wrap cell before the five visible slots.
-    let pitch = (scroll.w - clip.w) / (cells - 5) as f32;
     Some(Tile {
         rect: rect.normalized(root)?,
         clip: clip.normalized(root)?,
         pitch: pitch / root.w,
         resting_x: (at.x - pitch) / root.w,
         image,
+        twin,
         selected: (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.,
         visible: visible(s, image, r.context + 0x18),
         at: now(),
@@ -337,11 +372,16 @@ pub fn update(s: &Services, context: usize) -> Option<bool> {
         tile.filter(|t| t.selected && t.visible).map_or(0, |t| t.at),
         Ordering::Release,
     );
-    if let Some(t) = tile
+    // Motion history smooths focus only. Always bind the current live
+    // widgets, including the duplicate before it scrolls into view.
+    if let Some((_, t)) = sample
         && t.visible
         && ACTIVE.load(Ordering::Acquire)
     {
         bind(s, t.image);
+        if let Some(twin) = t.twin {
+            bind(s, twin);
+        }
     }
     tile.map(|t| t.selected)
 }
@@ -409,7 +449,9 @@ static ART: Mutex<Art> = Mutex::new(Art {
 });
 static CONFLICT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static BOUND: AtomicUsize = AtomicUsize::new(0);
+// Retain the last two distinct bindings through a native wrap. A pointer
+// alone is never sufficient evidence of ownership.
+static BOUND: Mutex<[usize; 2]> = Mutex::new([0; 2]);
 static LEASED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" fn patch(
@@ -496,6 +538,24 @@ fn available(s: &Services) -> Option<bool> {
             ),
     )
 }
+fn owned(s: &Services, owners: [usize; 2], refs: Option<u32>) -> bool {
+    let Some(refs) = refs else { return false };
+    if refs == 0 {
+        return true;
+    }
+    let mut count = 0;
+    for owner in owners {
+        if owner != 0
+            && s.ptr(owner) == Some(s.host.base + IMAGE)
+            && s.u32(owner + 0x80) == Some(SCREEN)
+            && s.u32(owner + 0x134) == Some(0xfdfa48e7)
+            && s.u64(owner + 0x178) == Some(COVER)
+        {
+            count += 1;
+        }
+    }
+    refs <= count
+}
 fn bind(s: &Services, image: usize) {
     // Avoid re-entering the property setter while a load is pending. Never
     // change the active handle, reference counts or the native opacity.
@@ -505,7 +565,12 @@ fn bind(s: &Services, image: usize) {
     {
         return;
     }
-    BOUND.store(image, Ordering::Release);
+    {
+        let mut owners = BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if owners[0] != image {
+            *owners = [image, owners[0]];
+        }
+    }
     let prop = 0x4374abebu32;
     if s.write(image + 0x198, &COVER.to_le_bytes()).is_some()
         && s.call(0x22ca4f0, &[image as u64, &prop as *const u32 as u64])
@@ -525,14 +590,8 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
         && let Some(s) = crate::SERVICES.get()
     {
         let refs = references(s);
-        let owner = BOUND.load(Ordering::Acquire);
-        // A single reference can also belong to a different screen if the
-        // game has destroyed our widget since the last vehicle session.
-        let ours = owner != 0
-            && s.ptr(owner) == Some(s.host.base + IMAGE)
-            && s.u32(owner + 0x80) == Some(SCREEN)
-            && (s.u64(owner + 0x198) == Some(COVER) || s.u64(owner + 0x178) == Some(COVER));
-        if refs != Some(0) && !(refs == Some(1) && ours) {
+        let owners = *BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if !owned(s, owners, refs) && !owned(s, owners, references(s)) {
             LEASED.store(false, Ordering::Release);
             CONFLICT.store(true, Ordering::Release);
             // Restage from the host's unmodified source with our patch inactive.
@@ -801,6 +860,29 @@ mod tests {
             assert_eq!(tile(&s, r, 0).unwrap().image, image);
             word(duplicate + 0x198, COVER as usize);
             assert!(tile(&s, r, 0).is_none());
+            // Two simultaneously live native instances are valid only at
+            // exactly one station cycle. Check both directions of travel.
+            for (near, far) in [(1316., 7020.), (1564., 7268.)] {
+                rect(content, far, 72., 216., 216.);
+                rect(wrap, near, 72., 216., 216.);
+                word(duplicate + 0x198, 0);
+                word(duplicate + 0x178, 0);
+                let incoming = tile(&s, r, 0).unwrap();
+                assert_eq!((incoming.image, incoming.twin), (duplicate, Some(image)));
+                word(duplicate + 0x198, COVER as usize);
+                word(duplicate + 0x178, COVER as usize);
+                let loaded = tile(&s, r, 0).unwrap();
+                assert_eq!((loaded.image, loaded.twin), (duplicate, Some(image)));
+                assert!(owned(&s, [image, duplicate], Some(2)));
+                assert!(!owned(&s, [image, duplicate], Some(3)));
+                word(image + 0x178, 0);
+                word(image + 0x198, 0);
+                let outgoing = tile(&s, r, 0).unwrap();
+                assert_eq!((outgoing.image, outgoing.twin), (duplicate, Some(image)));
+                assert!(!owned(&s, [image, duplicate], Some(2)));
+                word(image + 0x178, COVER as usize);
+                word(image + 0x198, COVER as usize);
+            }
         });
         number(image + 0x130, 77);
         assert_eq!(update(&s, context), None);
