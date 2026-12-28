@@ -504,7 +504,7 @@ unsafe fn entry(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
     callbacks.on_key = Some(on_key);
     callbacks.on_gamepad = Some(on_gamepad);
     callbacks.overlay = None;
-    crate::wheel::register_texture(&host);
+    crate::wheel::prepare_logo();
     // MPRIS can block. Keep it off the loading and script threads.
     let startup = std::thread::Builder::new()
         .name("deezer-startup".into())

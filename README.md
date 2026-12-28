@@ -4,7 +4,7 @@ A standalone Linux mod that adds Deezer to the vehicle radio wheel. The wheel dr
 
 ## Requirements
 
-- PengVIn with native mod ABI 1.4. Tested with PengVIn 0.3.3 and title build 1.0.2.1 on Linux x86-64. The mod checks the title layout at startup.
+- PengVIn with native texture support (mod ABI 1.11) and title build 1.0.2.1 on Linux x86-64. The mod checks the title layout at startup.
 - A signed-in Deezer Flatpak (`dev.aunetx.deezer`), a session D-Bus, PipeWire and `curl` for artwork.
 - Favorites use the desktop AT-SPI bus and the signed-in Deezer player bar. The mod calls AT-SPI directly. No Python packages, OAuth tokens or global accessibility setting are needed. It matches the add and remove actions in all 36 verified Deezer player locales, including locales that use the English fallback. If it cannot verify the player, track and button, it skips the action.
 - Enable PengVIn’s Radio Volume mod for the Low, Medium and High wheel settings.
@@ -40,9 +40,9 @@ With Deezer volume normalization enabled, a fixed −7 dB adjustment brings a no
 
 Leaving a vehicle with its engine running keeps the radio audible from the vehicle, with directional sound, muffling and distance attenuation.
 
-## Native artwork limitation
+## Native artwork
 
-This version borrows a 256 × 256 BC7 UI texture (`0x016CF4D3BA5F708D`) while available. The original image is a purple speedometer badge. Its other uses are unknown. The mod checks for competing references and stops substituting the cover if it detects a conflict. The cover may briefly be blank when the wheel opens. No original title texture, downloaded covers, music, or title files are included.
+The mod registers a private 256 × 256 native image before the wheel opens. The wheel draws the station logo or the current album cover using the same image key. The host releases it when the mod closes. No title textures, downloaded covers, music, or title files are included.
 
 ## License and credits
 

@@ -3,7 +3,7 @@
 // the correct radio cell and to synchronise the caption and input focus.
 use crate::{
     Services,
-    backend::{Info, WHEEL, deezer_radio_artwork, now},
+    backend::{Info, POWERED, SELECTED, WHEEL, deezer_radio_artwork, now},
 };
 use std::{
     cell::RefCell,
@@ -19,9 +19,9 @@ const IMAGE: usize = 0x619dba0;
 const LIST: usize = 0x631b060;
 const NAMES: [u32; 3] = [0xf73ec61a, 0x9809dd82, 0x9cd9cb41];
 const LOGO: &[u8] = include_bytes!("../logo.png");
-// This pinned build has no mod texture allocator. Borrow an unloaded 256²
-// UI stream, never a station's own texture. Check the directory before use.
-const COVER: u64 = 0x016c_f4d3_ba5f_708d;
+// A process-local native image property. The host owns the initial reference
+// until mod close. The wheel may hold several renderer references during a wrap.
+static IMAGE_KEY: AtomicU64 = AtomicU64::new(0);
 const SIZE: usize = 256 * 256 * 4;
 /// How many stations other mods added before ours: their wheel tiles are untextured like ours.
 static STATION_ORDINAL: AtomicUsize = AtomicUsize::new(0);
@@ -255,16 +255,17 @@ fn tile(s: &Services, r: &Registry, ordinal: usize) -> Option<Tile> {
             && (a.w - b.w).abs() < 0.5
             && (a.h - b.h).abs() < 0.5
     };
+    let key = IMAGE_KEY.load(Ordering::Acquire);
     for index in &r.images {
         let w = widget(s, r, *index, IMAGE, 0xfdfa48e7)?;
         // During rotation another cell can be blank. Prefer our actual
         // requested or resident image over every transient empty cell.
         let active = s.u64(w + 0x178)?;
-        if !matches!(active, 0 | COVER) {
+        if active != 0 && active != key {
             continue;
         }
         let requested = s.u64(w + 0x198)?;
-        if !matches!(requested, 0 | COVER) {
+        if requested != 0 && requested != key {
             continue;
         }
         let content = s.ptr(w + 0x70)?;
@@ -273,7 +274,7 @@ fn tile(s: &Services, r: &Registry, ordinal: usize) -> Option<Tile> {
             continue;
         }
         let entry = (Rect::read(s, content)?, w);
-        if active == COVER || requested == COVER {
+        if active != 0 || requested != 0 {
             if let Some((other, _)) = bound {
                 if !twins(entry.0, other) {
                     return None;
@@ -465,140 +466,41 @@ static ART: Mutex<Art> = Mutex::new(Art {
     powered: false,
     dirty: false,
 });
-static CONFLICT: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-// Retain the last two distinct bindings through a native wrap. A pointer
-// alone is never sufficient evidence of ownership.
-static BOUND: Mutex<[usize; 2]> = Mutex::new([0; 2]);
-static LEASED: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "C" fn patch(
-    out: *mut u8,
-    w: usize,
-    h: usize,
-    y: usize,
-    u: usize,
-    v: usize,
-    id: u64,
-    _: usize,
-) {
-    if out.is_null()
-        || id != COVER
-        || (w, h, y, u, v) != (256, 256, 0, 256, 256)
-        || !LEASED.load(Ordering::Acquire)
-    {
-        return;
-    }
-    let art = ART.lock().unwrap_or_else(|e| e.into_inner());
-    let pixels = art.pixels();
-    if pixels.len() == SIZE {
-        // SAFETY: the BC7 callback grants exclusive access to w*h RGBA texels.
-        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, SIZE) };
-    }
-}
-pub fn register_texture(host: &native::Host) {
+pub fn prepare_logo() {
     if let Some(logo) = decode(LOGO) {
         let mut art = ART.lock().unwrap_or_else(|e| e.into_inner());
         art.logo = logo;
         art.dirty = true;
     }
-    let gpu = host.gpu_ext();
-    gpu.tex_set_enabled(true);
-    // SAFETY: the host owns dispatch through shutdown. No borrowed data.
-    unsafe { gpu.tex_register_custom_bc7(COVER, 0., 1., patch, 0) }
 }
 
-// Read a bounded snapshot of the title's UI image table. An occupied bucket
-// holds 16 control bytes and 16 (name, dictionary, reference count) rows.
-// A second UI consumer must get the original texture, even while the wheel
-// is open. Do not retain a table address between samples.
-fn references(s: &Services) -> Option<u32> {
-    let b = s.host.base;
-    let count = s.u32(b + 0x98d4ad8)? as usize;
-    if count == 0 {
-        return Some(0);
-    }
-    if count > 4096 || !count.is_power_of_two() {
-        return None;
-    }
-    let table = s.ptr(b + 0x98d4ae0)?;
-    let mut block = [0u8; 0x110];
-    for step in 0..count {
-        let bucket = ((COVER as usize >> 7) + step) & (count - 1);
-        s.bytes(table + bucket * block.len(), &mut block)?;
-        for (i, &tag) in block[..16].iter().enumerate() {
-            if tag != (COVER & 127) as u8 {
-                continue;
-            }
-            let row = &block[16 + i * 16..];
-            if u64::from_le_bytes(row[..8].try_into().ok()?) == COVER {
-                return Some(u32::from_le_bytes(row[12..16].try_into().ok()?));
-            }
-        }
-        if block[..16].contains(&128) {
-            break;
-        }
-    }
-    Some(0)
-}
-
-fn available(s: &Services) -> Option<bool> {
-    let b = s.host.base;
-    let file = s.ptr(b + 0x929cf20)?;
-    let offset = 68 * 8;
-    let info = s.ptr(file)? + offset;
-    Some(
-        s.u32(file + 0x20)? == 0x271d
-            && s.u64(s.ptr(file + 0x10)? + offset)? == COVER
-            && s.u64(info)? == 0x10
-            && s.u64(b + 0x9c3e1d0 + 56 * 16 + 8)? == 0x6201000101000100
-            && s.ptr(b + IMAGE + 0x168)? == b + 0x22ca4f0
-            && s.matches(
-                0x22ca4f0,
-                &[0x56, 0x48, 0x83, 0xec, 0x30, 0x8b, 0x02, 0x48, 0x89, 0xce],
-            ),
-    )
-}
-fn owned(s: &Services, owners: [usize; 2], refs: Option<u32>) -> bool {
-    let Some(refs) = refs else { return false };
-    if refs == 0 {
-        return true;
-    }
-    let mut count = 0;
-    for owner in owners {
-        if owner != 0
-            && s.ptr(owner) == Some(s.host.base + IMAGE)
-            && s.u32(owner + 0x80) == Some(SCREEN)
-            && s.u32(owner + 0x134) == Some(0xfdfa48e7)
-            && s.u64(owner + 0x178) == Some(COVER)
-        {
-            count += 1;
-        }
-    }
-    refs <= count
-}
 fn bind(s: &Services, image: usize) {
-    // Avoid re-entering the property setter while a load is pending. Never
-    // change the active handle, reference counts or the native opacity.
-    if !LEASED.load(Ordering::Acquire)
+    let key = IMAGE_KEY.load(Ordering::Acquire);
+    if key == 0
         || s.u64(image + 0x198) != Some(0)
         || s.u64(image + 0x178) != Some(0)
+        || s.u64(image + 0x188) != Some(0)
+        || s.u32(image + 0x190) != Some(0)
     {
         return;
     }
-    {
-        let mut owners = BOUND.lock().unwrap_or_else(|e| e.into_inner());
-        if owners[0] != image {
-            *owners = [image, owners[0]];
-        }
-    }
     let prop = 0x4374abebu32;
-    if s.write(image + 0x198, &COVER.to_le_bytes()).is_some()
-        && s.call(0x22ca4f0, &[image as u64, &prop as *const u32 as u64])
-            .is_none()
+    if s.write(image + 0x198, &key.to_le_bytes()).is_none() {
+        return;
+    }
+    if s.call(0x22ca4f0, &[image as u64, &prop as *const u32 as u64])
+        .is_none()
     {
         let _ = s.write(image + 0x198, &0u64.to_le_bytes());
         s.host.log("Deezer Radio: native image setter unavailable");
+        return;
+    }
+    // The setter invalidates the old property. Resolve the already staged
+    // image on this layout, before the next deferred widget update.
+    if s.call(0x13b8880, &[image as u64]).is_none() {
+        s.host.log("Deezer Radio: native image resolution failed");
     }
 }
 // The wheel style and caption change together. Sample that state even
@@ -611,29 +513,14 @@ pub fn set_wheel_power(powered: bool) {
 pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
     let open = flags & WHEEL != 0;
     ACTIVE.store(open, Ordering::Release);
-    if CONFLICT.load(Ordering::Acquire) {
-        return;
-    }
-    if LEASED.load(Ordering::Acquire)
-        && let Some(s) = crate::SERVICES.get()
-    {
-        let refs = references(s);
-        let owners = *BOUND.lock().unwrap_or_else(|e| e.into_inner());
-        if !owned(s, owners, refs) && !owned(s, owners, references(s)) {
-            LEASED.store(false, Ordering::Release);
-            CONFLICT.store(true, Ordering::Release);
-            // Restage from the host's unmodified source with our patch inactive.
-            if let Some(h) =
-                crate::native::host().and_then(|a| unsafe { native::Host::from_raw(a) })
-            {
-                h.gpu_ext().tex_bump_custom_bc7(COVER);
-            }
-            s.host.log("Deezer Radio: releasing shared image stream");
-            return;
-        }
-    }
     let mut art = ART.lock().unwrap_or_else(|e| e.into_inner());
-    art.power(WHEEL_POWER.load(Ordering::Acquire));
+    // When the wheel is closed its track widget can still carry the previous
+    // station's style. Preload the selected receiver's actual power state.
+    art.power(if !open && flags & SELECTED != 0 {
+        flags & POWERED != 0
+    } else {
+        WHEEL_POWER.load(Ordering::Acquire)
+    });
     if let Some(i) = info
         && i.artwork_revision != art.revision
         && !runtime.is_null()
@@ -649,25 +536,42 @@ pub fn publish(runtime: *mut c_void, info: Option<&Info>, flags: u32) {
         }
         art.revision = revision;
     }
-    if !open || !art.dirty {
+    if !art.dirty || runtime.is_null() || art.pixels().len() != SIZE {
         return;
     }
     let Some(host) = crate::native::host().and_then(|a| unsafe { native::Host::from_raw(a) })
     else {
         return;
     };
-    if !LEASED.load(Ordering::Acquire) {
-        if !crate::SERVICES
-            .get()
-            .is_some_and(|s| available(s) == Some(true) && references(s) == Some(0))
+    let key = IMAGE_KEY.load(Ordering::Acquire);
+    if key == 0 {
+        // Preload on the first radio tick, before the wheel creates its widgets.
+        let Some(s) = crate::SERVICES.get() else {
+            return;
+        };
+        if s.ptr(s.host.base + IMAGE + 0x168) != Some(s.host.base + 0x22ca4f0)
+            || !s.matches(
+                0x22ca4f0,
+                &[0x56, 0x48, 0x83, 0xec, 0x30, 0x8b, 2, 0x48, 0x89, 0xce],
+            )
+            || !s.matches(
+                0x13b8880,
+                &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x48, 0x89, 0xce],
+            )
         {
+            s.host.log("Deezer Radio: unsupported native image widget");
+            art.dirty = false;
             return;
         }
-        LEASED.store(true, Ordering::Release);
-    }
-    drop(art);
-    if host.gpu_ext().tex_bump_custom_bc7(COVER) {
-        ART.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
+        if let Some(key) = host.create_native_texture(256, 256, art.pixels()) {
+            IMAGE_KEY.store(key, Ordering::Release);
+            art.dirty = false;
+            s.host.log(&format!(
+                "Deezer Radio: registered private station image {key:#x}"
+            ));
+        }
+    } else if host.update_native_texture(key, art.pixels()) {
+        art.dirty = false;
     }
 }
 
@@ -708,22 +612,6 @@ mod tests {
         assert!(a.dirty);
         assert_eq!(a.pixels(), changed);
         assert!(decode(b"bad jpeg").is_none());
-    }
-    #[test]
-    fn refuses_occupied_or_unreadable_streams() {
-        let s = registry_services();
-        let base = s.host.base;
-        let table = 0x900300000;
-        number(base + 0x98d4ad8, 1);
-        word(base + 0x98d4ae0, table);
-        put(table, &[128; 0x110]);
-        assert_eq!(references(&s), Some(0));
-        put(table, &[(COVER & 127) as u8]);
-        word(table + 16, COVER as usize);
-        number(table + 28, 2);
-        assert_eq!(references(&s), Some(2));
-        number(base + 0x98d4ad8, 3);
-        assert_eq!(references(&s), None);
     }
     fn word(at: usize, v: usize) {
         put(at, &(v as u64).to_le_bytes());
@@ -897,6 +785,8 @@ mod tests {
         word(duplicate + 0x178, 0);
         rect(wrap, 1316., 72., 216., 216.);
         *MOTION.lock().unwrap() = None;
+        const COVER: u64 = 0x1234_5678_9012_3456;
+        IMAGE_KEY.store(COVER, Ordering::Release);
         word(image + 0x198, COVER as usize);
         REGISTRY.with(|r| {
             let r = r.borrow();
@@ -919,17 +809,15 @@ mod tests {
                 word(duplicate + 0x178, COVER as usize);
                 let loaded = tile(&s, r, 0).unwrap();
                 assert_eq!((loaded.image, loaded.twin), (duplicate, Some(image)));
-                assert!(owned(&s, [image, duplicate], Some(2)));
-                assert!(!owned(&s, [image, duplicate], Some(3)));
                 word(image + 0x178, 0);
                 word(image + 0x198, 0);
                 let outgoing = tile(&s, r, 0).unwrap();
                 assert_eq!((outgoing.image, outgoing.twin), (duplicate, Some(image)));
-                assert!(!owned(&s, [image, duplicate], Some(2)));
                 word(image + 0x178, COVER as usize);
                 word(image + 0x198, COVER as usize);
             }
         });
+        IMAGE_KEY.store(0, Ordering::Release);
         number(image + 0x130, 77);
         assert_eq!(update(&s, context), None);
         number(image + 0x130, 2204);
