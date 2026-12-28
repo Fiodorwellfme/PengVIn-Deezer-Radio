@@ -27,7 +27,7 @@ pub fn power_picture(id: u32) {
     }
 }
 const KEYS: u32 = PAD_A | PAD_B | PAD_X;
-const HOLD: u64 = 700_000_000;
+const HOLD: u64 = 300_000_000;
 const STALE: u64 = 250_000_000;
 
 #[derive(Default)]
@@ -216,7 +216,7 @@ mod tests {
             assert!(keyboard.key(b'R', true, true, n * 200_000_000, true));
             assert_eq!(
                 keyboard.tick(n * 200_000_000, true, Some(12)),
-                (n == 4).then_some((3, 12))
+                (n == 2).then_some((3, 12))
             );
         }
         assert!(keyboard.key(b'R', false, false, 900_000_000, true));
@@ -232,9 +232,8 @@ mod tests {
             i.pad(0, 5, true);
         }
         assert_eq!(i.pad(PAD_A, 6, true), PAD_A);
-        for n in 1..=3 {
-            assert_eq!(i.tick(n * 200_000_000, true, Some(1)), None);
-        }
+        assert_eq!(i.tick(150_000_006, true, Some(1)), None);
+        assert_eq!(i.tick(300_000_005, true, Some(1)), None);
         assert_eq!(i.tick(6 + HOLD, true, Some(1)), Some((3, 1)));
         assert_eq!(i.tick(7 + HOLD, true, Some(1)), None);
         let mut released = 0;
@@ -255,6 +254,24 @@ mod tests {
         i.filter(&mut end, HOLD + 200_000_000, true);
         assert_eq!(end, 0, "no delayed A after leaving the wheel");
     }
+    #[test]
+    fn release_at_300_ms_favourites_once_even_between_ticks() {
+        for (elapsed, favourite) in [(299_999_999, false), (300_000_000, true)] {
+            let mut input = Input::default();
+            input.tick(0, true, Some(9));
+            input.pad(PAD_A, 0, true);
+            assert_eq!(input.tick(200_000_000, true, Some(9)), None);
+            let mut buttons = 0;
+            input.filter(&mut buttons, elapsed, true);
+            assert_eq!(buttons, if favourite { 0 } else { PAD_A });
+            assert_eq!(
+                input.tick(310_000_000, true, Some(9)),
+                favourite.then_some((3, 9))
+            );
+            assert_eq!(input.tick(320_000_000, true, Some(9)), None);
+        }
+    }
+
     #[test]
     fn queued_commands_are_bounded_and_stale_or_unfocused_ones_are_discarded() {
         let mut i = Input::default();
