@@ -1,195 +1,131 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Use the title's localized text object contract, as in NativeMetadata.h. Only
-// our private key is redirected; WKTT and every other label keep their objects.
+//! Resolve the private radio ID before the wheel formats the station name.
 use crate::{
     SERVICES, Services,
-    title::{STATION_KEY, WKTT_KEY},
+    title::{HOOK_GATE, STATION_KEY},
 };
-use pengvin_mod::{Install, hooks::RegsEx};
-use std::{
-    cell::RefCell,
-    sync::{
-        OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
-const LOOKUP: usize = 0x4ffe10;
-const SIGNATURE: &[u8] = &[
-    0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xc8, 0xf7, 0xd0, 0xa9, 0xff, 0xff, 0x3f, 0,
+use pengvin_mod::{Install, Regs};
+use std::sync::OnceLock;
+
+// The audio registry and the station display table are separate. The script
+// asks the latter for a 24-byte record before localizing its label. A miss
+// returns the generic missing-label key, losing the station identity.
+pub(crate) const DISPLAY: usize = 0x4c07e20;
+pub(crate) const DISPLAY_CODE: &[u8] = &[
+    0x48, 0x8b, 0x05, 0xd1, 0x4f, 0xf5, 0x05, // load radio manager
+    0x49, 0x89, 0xd1, 0x0f, 0xb7, 0x50, 0x10, // output and entry count
+    0x41, 0x89, 0xc8, 0x48, 0x8b, 0x48, 0x08, // ID and entries
+    0xe9, 0x36, 0xab, 0x85, 0xfd, // native lookup at 0x2462970
 ];
-// Whether this nested lookup is for our station.
-thread_local! { static REQUESTS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
-// The title's text object: its vtable and its text. The text follows the station's current
-// name (crate::service), in the encoding of the title's own WKTT object.
+#[repr(C)]
+struct DisplayRow {
+    station: u32,
+    label: u32,
+    artwork: u64,
+    flags: u32,
+    padding: u32,
+}
+#[repr(C)]
+struct DisplayTable {
+    reserved: u64,
+    rows: &'static DisplayRow,
+    count: u16,
+}
+static DEEZER: DisplayTable = DisplayTable {
+    reserved: 0,
+    rows: &DisplayRow {
+        station: STATION_KEY,
+        label: STATION_KEY,
+        artwork: 0, // supplied separately by the native texture API
+        flags: 0,
+        padding: 0,
+    },
+    count: 1,
+};
+// At +7 the title has loaded the manager into RAX. The remaining code
+// only reads the table at +8 and count at +16. Redirect just this one
+// lookup to immutable storage without touching the shared registry.
+unsafe extern "win64" fn display_table(regs: *mut pengvin_mod::Regs) {
+    let regs = unsafe { &mut *regs };
+    if regs.rcx as u32 == STATION_KEY {
+        regs.rax = std::ptr::addr_of!(DEEZER) as u64;
+    }
+}
+// The localized plain-text object in this title has a vtable and a
+// NUL-terminated UTF-8 string. Its getter copies the pointer into the
+// native text value. Both the object and string must outlive the wheel.
+pub(crate) const PLAIN_TEXT: usize = 0x6501a20;
+pub(crate) const GET_TEXT: usize = 0x3756770;
+pub(crate) const GET_TEXT_CODE: &[u8] = &[
+    0x48, 0x8b, 0x41, 0x08, 0xc5, 0xf8, 0x57, 0xc0, 0x49, 0x89, 0x40, 0x18,
+];
 #[repr(C)]
 struct Text {
     vtable: usize,
-    text: AtomicUsize,
+    text: usize,
 }
-struct Label {
-    text: Text,
-    utf16: bool,
-}
-static LABEL: OnceLock<Label> = OnceLock::new();
-fn name(utf16: bool) -> usize {
-    if utf16 {
-        crate::service::utf16_ptr() as usize
-    } else {
-        crate::service::utf8().as_ptr() as usize
-    }
-}
+static LABEL: OnceLock<Text> = OnceLock::new();
 pub fn validate(s: &Services) -> bool {
-    s.matches(LOOKUP, SIGNATURE)
+    s.matches(DISPLAY, DISPLAY_CODE)
+        && s.ptr(s.host.base + PLAIN_TEXT + 8) == Some(s.host.base + GET_TEXT)
+        && s.matches(GET_TEXT, GET_TEXT_CODE)
 }
 pub fn stage(s: &Services, install: &mut Install) -> bool {
+    // The host checks the call destination before installing either hook.
     unsafe {
-        install.entry_ex(
-            s.host.base + LOOKUP,
-            &SIGNATURE[..5],
-            Some(before),
-            Some(after),
-            None,
+        install.entry(
+            s.host.base + DISPLAY + 7,
+            &DISPLAY_CODE[7..14],
+            display_table,
+            Some(&HOOK_GATE),
+        ) && install.call(
+            s.host.base + 0x3758453,
+            s.host.base + 0x4ffe10,
+            localized_name,
+            Some(&HOOK_GATE),
+            true,
         )
     }
 }
-unsafe extern "win64" fn before(regs: *mut RegsEx) {
+unsafe extern "win64" fn localized_name(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
-    let which = u8::from(regs.rdx as u32 == STATION_KEY);
-    REQUESTS.with(|requests| requests.borrow_mut().push(which));
-    if which != 0 {
-        regs.rdx = WKTT_KEY as u64;
-    }
-}
-unsafe extern "win64" fn after(regs: *mut RegsEx) {
-    let which = REQUESTS.with(|requests| requests.borrow_mut().pop().unwrap_or(0));
-    if which == 0 {
-        return;
-    }
-    let Some(s) = SERVICES.get() else {
-        return;
-    };
-    let regs = unsafe { &mut *regs };
-    if let Some(label) = label(s, regs.rax as usize) {
-        regs.rax = label as *const Text as u64;
-    }
-}
-fn label(s: &Services, object: usize) -> Option<&'static Text> {
-    let label = match LABEL.get() {
-        Some(label) => label,
-        None => {
-            let (vtable, utf16) = make_label(s, object)?;
-            LABEL.get_or_init(|| Label {
-                text: Text {
-                    vtable,
-                    text: AtomicUsize::new(name(utf16)),
-                },
-                utf16,
-            })
-        }
-    };
-    // Each lookup reads the current station name: the player may have changed.
-    label.text.text.store(name(label.utf16), Ordering::Relaxed);
-    Some(&label.text)
-}
-/// The title's text object vtable, and whether its text is UTF-16.
-fn make_label(s: &Services, object: usize) -> Option<(usize, bool)> {
-    let vtable = s.ptr(object)?;
-    let end = s.host.base.checked_add(s.host.image_size as usize)?;
-    if !(s.host.base..end.checked_sub(16)?).contains(&vtable) {
-        return None;
-    }
-    let getter = s.ptr(vtable + 8)?;
-    if !(s.host.base..end).contains(&getter) {
-        return None;
-    }
-    let text = s.ptr(object + 8)?;
-    // WKTT's localized values are known for this title build. Match the
-    // complete value rather than guessing UTF-16 from the second byte (which
-    // misidentifies Chinese UTF-16 as UTF-8).
-    const NAMES: &[&str] = &[
-        "WKTT",
-        "NSLV",
-        "WKTT (Sabemos la verdad)",
-        "~fo|FontName=$font7~WKTT~fo~",
-        "洞若观火",
-        "真相大揭秘",
-    ];
-    let mut utf8 = Vec::new();
-    for i in 0..128 {
-        let b = s.u8(text + i)?;
-        if b == 0 {
-            break;
-        }
-        utf8.push(b);
-    }
-    let utf16 = if NAMES.iter().any(|name| name.as_bytes() == utf8) {
-        false
+    // Zero lets the game handle every other key with its own dictionary.
+    regs.rax = if regs.rdx as u32 == STATION_KEY
+        && let Some(s) = SERVICES.get()
+    {
+        let label = LABEL.get_or_init(|| Text {
+            vtable: s.host.base + PLAIN_TEXT,
+            text: crate::service::utf8().as_ptr() as usize,
+        });
+        std::ptr::from_ref(label) as u64
     } else {
-        let mut utf16 = Vec::new();
-        for i in 0..128 {
-            let word = s.u16(text + i * 2)?;
-            if word == 0 {
-                break;
-            }
-            utf16.push(word);
-        }
-        let decoded = String::from_utf16(&utf16).ok()?;
-        if !NAMES.contains(&decoded.as_str()) {
-            return None;
-        }
-        true
+        0
     };
-    Some((vtable, utf16))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn station_text_preserves_the_titles_utf8_or_utf16_object_contract() {
-        let s = crate::tests::registry_services();
-        let object = s.host.base + 0x1000;
-        let vtable = s.host.base + 0x2000;
-        let source = s.host.base + 0x3000;
-        crate::tests::put(object, &(vtable as u64).to_le_bytes());
-        crate::tests::put(object + 8, &(source as u64).to_le_bytes());
-        crate::tests::put(vtable + 8, &((s.host.base + 0x4000) as u64).to_le_bytes());
-        for name in ["WKTT", "真相大揭秘"] {
-            let bytes = format!("{name}\0").into_bytes();
-            crate::tests::put(source, &bytes);
-            assert_eq!(make_label(&s, object), Some((vtable, false)));
-            let bytes: Vec<u8> = name
-                .encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            crate::tests::put(source, &bytes);
-            assert_eq!(make_label(&s, object), Some((vtable, true)));
-        }
-        crate::tests::put(object, &0u64.to_le_bytes());
-        assert!(make_label(&s, object).is_none());
-    }
-    #[test]
-    fn stock_labels_are_never_rewritten_and_nested_requests_keep_their_identity() {
-        let mut registers: RegsEx = unsafe { std::mem::zeroed() };
-        registers.rdx = WKTT_KEY as u64;
-        unsafe {
-            before(&mut registers);
-        }
-        assert_eq!(registers.rdx, WKTT_KEY as u64);
-        registers.rdx = STATION_KEY as u64;
-        unsafe {
-            before(&mut registers);
-        }
-        assert_eq!(registers.rdx, WKTT_KEY as u64);
-        REQUESTS.with(|requests| assert_eq!(*requests.borrow(), vec![0, 1]));
-        REQUESTS.with(|requests| {
-            requests.borrow_mut().pop();
-        });
-        registers.rax = 1234;
-        unsafe {
-            after(&mut registers);
-        }
-        assert_eq!(registers.rax, 1234);
+    fn only_our_lookup_uses_the_private_display_row() {
+        assert_eq!(std::mem::size_of::<DisplayRow>(), 24);
+        assert_eq!(std::mem::offset_of!(DisplayTable, rows), 8);
+        assert_eq!(std::mem::offset_of!(DisplayTable, count), 16);
+        assert_eq!(std::mem::offset_of!(Text, text), 8);
+        let mut r: Regs = unsafe { std::mem::zeroed() };
+        r.rax = 123;
+        r.rdx = crate::title::WKTT_KEY as u64;
+        r.rcx = r.rdx;
+        unsafe { display_table(&mut r) };
+        assert_eq!(r.rax, 123);
+        unsafe { localized_name(&mut r) };
+        assert_eq!(r.rax, 0);
+        r.rcx = STATION_KEY as u64;
+        unsafe { display_table(&mut r) };
+        assert_eq!(r.rax, std::ptr::addr_of!(DEEZER) as u64);
+        assert_eq!(DEEZER.count, 1);
+        assert_eq!(DEEZER.rows.station, STATION_KEY);
+        assert_eq!(DEEZER.rows.label, STATION_KEY);
+        assert_eq!(r.rdx, crate::title::WKTT_KEY as u64);
     }
 }

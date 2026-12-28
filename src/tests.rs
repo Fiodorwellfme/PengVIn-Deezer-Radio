@@ -174,10 +174,16 @@ fn streams_api() -> Streams {
 }
 fn layout() {
     put(
-        BASE + 0x4ffe10,
-        &[
-            0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xc8, 0xf7, 0xd0, 0xa9, 0xff, 0xff, 0x3f, 0,
-        ],
+        BASE + crate::station_label::DISPLAY,
+        crate::station_label::DISPLAY_CODE,
+    );
+    put(
+        BASE + crate::station_label::PLAIN_TEXT + 8,
+        &((BASE + crate::station_label::GET_TEXT) as u64).to_le_bytes(),
+    );
+    put(
+        BASE + crate::station_label::GET_TEXT,
+        crate::station_label::GET_TEXT_CODE,
     );
     for (r, b) in title::SIGNATURES {
         put(BASE + r, b)

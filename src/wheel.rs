@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The title renders the station sprite. Geometry is only used to identify
-// the correct radio cell and to synchronise the caption and input focus.
+// the correct radio cell and to synchronise input focus.
 use crate::{
     Services,
     backend::{Info, POWERED, SELECTED, WHEEL, deezer_radio_artwork, now},
@@ -168,7 +168,6 @@ struct Tile {
     twin: Option<usize>,
     resting_x: f32,
     selected: bool,
-    only_custom: bool,
     visible: bool,
     at: u64,
 }
@@ -342,26 +341,9 @@ fn tile(s: &Services, r: &Registry, ordinal: usize) -> Option<Tile> {
         image,
         twin,
         selected: (rect.x + rect.w * 0.5 - (clip.x + clip.w * 0.5)).abs() < 2.,
-        // The native formatter supplies no name for a custom station.
-        // A second unbound cell makes that signal ambiguous until centred.
-        only_custom: bound.is_some() && empty.len() == 1 + usize::from(twin.is_some()),
         visible: visible(s, image, r.context + 0x18),
         at: now(),
     })
-}
-impl Tile {
-    fn caption_candidate(&self) -> bool {
-        if self.selected {
-            return true;
-        }
-        // The title switches the caption when the slide starts. A single
-        // step can target the current cell or its immediate neighbour.
-        let centre = self.clip.x + (self.clip.w - self.rect.w) * 0.5;
-        self.visible
-            && self.only_custom
-            && self.pitch > 0.
-            && ((self.resting_x - centre) / self.pitch).round().abs() <= 1.
-    }
 }
 static CENTRED: AtomicU64 = AtomicU64::new(0);
 pub fn update(s: &Services, context: usize) -> Option<bool> {
@@ -402,7 +384,7 @@ pub fn update(s: &Services, context: usize) -> Option<bool> {
             bind(s, twin);
         }
     }
-    tile.map(|t| t.caption_candidate())
+    tile.map(|t| t.selected)
 }
 pub fn controls_active() -> bool {
     let at = CENTRED.load(Ordering::Acquire);
@@ -812,23 +794,6 @@ mod tests {
             assert_eq!(tile(&s, r, 0).unwrap().image, image);
             word(image + 0x178, COVER as usize);
             assert_eq!(tile(&s, r, 0).unwrap().image, image);
-            // The title clears the station name before either direction
-            // of the slide has moved. Only the unique mod tile can claim it.
-            for sign in [-1., 1.] {
-                rect(content, 2060. + sign * 248., 72., 216., 216.);
-                word(duplicate + 0x178, 0);
-                assert!(!tile(&s, r, 0).unwrap().caption_candidate());
-                word(duplicate + 0x178, 42);
-                for fraction in [0., 0.25, 0.5, 0.75] {
-                    rect(list, 1060. - sign * 248. * fraction, 64., 6184., 232.);
-                    let moving = tile(&s, r, 0).unwrap();
-                    assert!(moving.caption_candidate());
-                    assert!(!moving.selected);
-                }
-                rect(list, 1060., 64., 6184., 232.);
-                rect(content, 2060. + sign * 496., 72., 216., 216.);
-                assert!(!tile(&s, r, 0).unwrap().caption_candidate());
-            }
             word(duplicate + 0x178, 0);
             word(duplicate + 0x198, COVER as usize);
             assert!(tile(&s, r, 0).is_none());
