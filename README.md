@@ -1,30 +1,92 @@
 # Deezer Radio for PengVIn
 
-A standalone Linux mod that adds Deezer to the vehicle radio wheel. The wheel draws the album cover in its native image widget and displays the song title and artist. The mod uses the existing Deezer Flatpak session through MPRIS and PipeWire. It does not need Nubston Radio Manager or a separate Deezer login.
+A standalone Linux mod that adds Deezer to the vehicle radio wheel. The wheel draws the album cover in its native image widget and displays the song title and artist. It works with your existing Deezer session and runs independently of Nubston Radio Manager.
 
 ## Requirements
 
-- PengVIn with native texture support (mod ABI 1.11) and title build 1.0.2.1 on Linux x86-64. The mod checks the title layout at startup.
-- A signed-in Deezer Flatpak (`dev.aunetx.deezer`), a session D-Bus, PipeWire and `curl` for artwork.
-- Favorites use the desktop AT-SPI bus and the signed-in Deezer player bar. The mod calls AT-SPI directly. No Python packages, OAuth tokens or global accessibility setting are needed. It matches the add and remove actions in all 36 verified Deezer player locales, including locales that use the English fallback. If it cannot verify the player, track and button, it skips the action.
-- Enable PengVIn’s Radio Volume mod for the Low, Medium and High wheel settings.
+Use a Linux x86-64 desktop with a working PengVIn setup for title **1.0.2.1**. The mod needs a host with **native textures and mod ABI 1.11**. An older host will refuse the package. Both mod SDKs are bundled here.
 
-## Build and install
+Playback uses the signed-in [Deezer Flatpak](https://flathub.org/apps/dev.aunetx.deezer), the desktop D-Bus session for MPRIS controls and PipeWire for audio. Album covers use `curl` through PengVIn’s network-enabled program helper. Favorites use the desktop AT-SPI bus and the signed-in player bar. You do not need a developer account, Python packages, OAuth tokens or a system-wide accessibility change.
 
-Use the Rust toolchain pinned in `rust-toolchain.toml`, a C++20 compiler, pkg-config and development files for D-Bus, PipeWire and libcurl. Both PengVIn SDKs are included.
+## Install on Fedora
+
+### 1. Install the desktop and build dependencies
+
+Run these commands from your normal desktop session. On other distributions, install the equivalent packages for a C++20 compiler, pkg-config, D-Bus, PipeWire and libcurl development files. The Rust version is pinned in `rust-toolchain.toml`.
 
 ```sh
+sudo dnf install git gcc gcc-c++ pkgconf-pkg-config dbus-devel pipewire-devel \
+    libcurl-devel curl flatpak pipewire wireplumber at-spi2-core glslang
+if ! command -v rustup >/dev/null; then
+    sudo dnf install rustup
+    rustup-init --profile minimal --default-toolchain none
+    . "$HOME/.cargo/env"
+fi
+pkg-config --modversion dbus-1 libpipewire-0.3 libcurl
+```
+
+If you just installed your desktop audio services, sign out and back in before continuing.
+
+### 2. Install Deezer and sign in
+
+If `flatpak info dev.aunetx.deezer` already finds your installation, open it and sign in. Otherwise, add [Flathub](https://flatpak.org/setup/Fedora) for your user and install the community desktop client.
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install --user flathub dev.aunetx.deezer
+flatpak run dev.aunetx.deezer
+```
+
+Play a track once to verify your account and audio, then pause it. Run PengVIn as the same desktop user.
+
+### 3. Use a PengVIn build with native textures
+
+Skip this step if your launcher already includes the [native texture API](https://git.pengvin.dev/pengvin/pengvin/pulls/2086). To try the tested version alongside an existing installation, build the host in a separate directory. Follow the [PengVIn setup guide](https://git.pengvin.dev/pengvin/pengvin/src/branch/main/README.md) for hardware and graphics prerequisites.
+
+```sh
+git clone --branch mod-native-textures --single-branch https://git.pengvin.dev/Fiodorwellfme/pengvin.git pengvin-native-textures
+cd pengvin-native-textures
+git switch --detach fe9c3c684ba304a173ee92191be36546dac0d3d2
+cargo build --locked --profile quick -p pengvin
+cd ..
+```
+
+### 4. Build and install the mod
+
+From the same parent directory, clone the mod using a GitHub account with access to this repository. If you already have this checkout, start in its root and skip the first two commands.
+
+```sh
+git clone https://github.com/Fiodorwellfme/PengVIn-Deezer-Radio.git
+cd PengVIn-Deezer-Radio
 cargo test --release --locked
 cargo build --release --locked
 ```
 
-With the title closed, create a `deezer-radio` directory in PengVIn’s mods folder, normally `~/.local/share/PengVIn/mods/`. If you already have a copy, back it up outside the mods folder first. Copy the following files into the directory and enable **Deezer Radio** in PengVIn.
+Close the title first. If you have an older `deezer-radio` folder, move it outside the mods directory as a backup. The commands below use the default mods path. If you selected another folder under **Launcher → Mods**, set `mods` to that path instead.
 
-- `target/release/libdeezer_radio.so`
-- `mod.toml` and `icon.svg`
-- `LICENSE` and `NOTICE`
+```sh
+mods="${XDG_DATA_HOME:-$HOME/.local/share}/PengVIn/mods"
+dest="$mods/deezer-radio"
+mkdir -p "$mods" &&
+    mkdir "$dest" &&
+    install -m 755 target/release/libdeezer_radio.so "$dest/" &&
+    install -m 644 mod.toml icon.svg LICENSE NOTICE "$dest/"
+```
+
+Open the compatible launcher. If you built it in step 3 and followed the directory layout above, run `../pengvin-native-textures/target/quick/pengvin gui` from the mod checkout. Select your title directory and complete graphics setup if prompted.
+
+In **Mods**, enable **Deezer Radio**. For the Low, Medium and High wheel settings, also enable the bundled **Radio Volume** mod. Start the title from this launcher, enter a vehicle and select Deezer Radio. Turn the receiver on and skip to a track on another album to check that the artwork changes.
+
+### Troubleshooting
+
+- **Incompatible ABI** — Check which launcher started the title. The desktop shortcut may still point to an older release.
+- **No audio** — Confirm the Flatpak can play a track, then run `systemctl --user status pipewire wireplumber` from the same desktop session.
+- **Only the station logo appears** — Check that the receiver is on, the track has artwork and `curl` is available. The mod keeps the logo if a cover download fails.
+- **Favorites do nothing** — Check that the signed-in desktop player shows the current track. The mod skips the action if it cannot verify the track and favorite button through AT-SPI.
 
 ## Controls
+
+The favorites control recognizes the player bar in all 36 tested Deezer locales.
 
 At startup the mod pauses existing playback or opens the installed Deezer Flatpak. If the running player is missing from a working accessibility bus, the mod requests a graceful quit through MPRIS and relaunches Deezer once with app-specific accessibility flags. It leaves an accessible player running and never force-closes the app. Selecting Deezer Radio with the vehicle radio on starts playback.
 
