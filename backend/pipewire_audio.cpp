@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pipewire_audio.h"
-#include "queue.h"
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/format-utils.h>
@@ -181,13 +180,11 @@ struct PipeWireAudio::Impl {
     std::map<uint32_t,std::unique_ptr<NativeRoute>> native;
     bool sinkConfigured{};
     std::set<uint32_t> evicted;
-    Queue<MixState,128> states;
-    MixState current;
+    std::atomic<uint64_t> audibleUntil{};
     std::atomic<uint64_t> captured{}, rendered{}, underruns{}, overruns{};
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
     std::atomic<bool> routeReady{false};
     std::atomic<bool> streamError{false};
-    std::atomic<bool> hardMute{true};
     const std::atomic<bool> *emergencyMute{}, *hostPaused{};
     explicit Impl(const AudioConfig& c, sr_output out, const std::atomic<bool> *mute, const std::atomic<bool> *paused) : config(c), output(out), emergencyMute(mute), hostPaused(paused) {
         static std::once_flag init;
@@ -300,6 +297,9 @@ struct PipeWireAudio::Impl {
                 static const auto events = [] { pw_node_events e{}; e.version=PW_VERSION_NODE_EVENTS; e.info=nodeInfo; e.param=nodeParam; return e; }();
                 pw_node_add_listener(node->proxy, &node->listener, &events, node.get());
                 if (node->props[PW_KEY_MEDIA_CLASS]=="Stream/Output/Audio") {
+                    // Deezer may create its first output only after MPRIS Play.
+                    // Check the new stream on the next service pass.
+                    self.nextIdentityCheck=0;
                     uint32_t param=SPA_PARAM_Props;
                     pw_node_subscribe_params(node->proxy,&param,1);
                 }
@@ -391,13 +391,10 @@ struct PipeWireAudio::Impl {
         pw_stream_queue_buffer(self.capture,buffer);
     }
     void render(const char *source, uint32_t frames) noexcept {
-        MixState next;
-        while (states.pop(next)) current=next;
-        const auto now=monotonicNs();
-        const bool mute=current.hardMute || hardMute.load(std::memory_order_relaxed) ||
+        const bool mute=monotonicNs()>audibleUntil.load(std::memory_order_relaxed) ||
             (emergencyMute && emergencyMute->load(std::memory_order_relaxed)) ||
             (hostPaused && hostPaused->load(std::memory_order_relaxed)) ||
-            !routeReady.load(std::memory_order_relaxed) || now<current.time || now-current.time>current.lifetime;
+            !routeReady.load(std::memory_order_relaxed);
         if (mute) {
             output.flush(output.context);
             return;
@@ -833,10 +830,9 @@ struct PipeWireAudio::Impl {
 PipeWireAudio::PipeWireAudio(const AudioConfig& config, sr_output output, const std::atomic<bool> *mute, const std::atomic<bool> *paused) : impl_(std::make_unique<Impl>(config,output,mute,paused)) { impl_->start(); }
 PipeWireAudio::~PipeWireAudio()=default;
 void PipeWireAudio::update(MixState state) {
-    // At most one publication per 20 ms worker cycle. If output is suspended,
-    // retain silence rather than blocking the desktop worker.
-    impl_->states.push(state);
-    impl_->hardMute.store(state.hardMute,std::memory_order_relaxed);
+    // A paused stream can go without capture callbacks indefinitely. Publish
+    // only the latest expiry so old OFF snapshots cannot crowd out the first ON.
+    impl_->audibleUntil.store(state.hardMute ? 0 : state.time+state.lifetime,std::memory_order_relaxed);
 }
 AudioStats PipeWireAudio::service(uint32_t pid) { return impl_->service(pid); }
 bool deezerFlatpak(uint32_t pid) { return flatpakIdentity(pid).valid(); }

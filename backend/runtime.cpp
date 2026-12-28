@@ -80,7 +80,6 @@ struct sr_runtime {
         PlaybackPolicy policy;
         std::string owner, status="Waiting for validated game state";
         uint32_t pid{};
-        bool tuned=false;
         uint64_t inspected{}, inspectAgain{};
         uint64_t nextRead{}, retryAt{}, commandRetry{};
         try {
@@ -106,16 +105,12 @@ struct sr_runtime {
                                     owner=std::move(current);
                                 }
                             }
-                            if (!owner.empty()) {
-                                track=media->read(owner);
-                                if (!tuned) status="Deezer connected";
-                            }
+                            if (!owner.empty()) track=media->read(owner);
                             else status="Waiting for Deezer Flatpak";
                         }
-                        // Pause before the first tune as well, but only create the
-                        // private PipeWire sink when a powered car actually needs it.
-                        if ((effective.flags & (SR_SELECTED|SR_POWERED))==(SR_SELECTED|SR_POWERED)) tuned=true;
-                        if (!owner.empty() && tuned) {
+                        // Prepare the verified player's route while paused. Playback and
+                        // the game feed still require a powered receiver tuned to Deezer.
+                        if (!owner.empty()) {
                             if (!audio) audio=std::make_unique<PipeWireAudio>(config,output,&emergencyMute,&hostPaused);
                             audio->update(mixState(effective,now));
                             audioStats=audio->service(pid);
@@ -153,8 +148,6 @@ struct sr_runtime {
                                     }
                                 }
                             }
-                        } else commands.discard();
-                        if (!owner.empty()) {
                             policy.observe(track,now);
                             const auto method=policy.update(effective,now,owner,track,true);
                             if (!stop.load() && !method.empty() && now>=commandRetry) {
@@ -167,7 +160,7 @@ struct sr_runtime {
                                 }
                             }
                             if (policy.pending()) nextRead=std::min<uint64_t>(nextRead,now+100000000ull);
-                        }
+                        } else commands.discard();
                     } else {
                         commands.discard();
                         if (audio) audio->update(mixState(effective,now));
