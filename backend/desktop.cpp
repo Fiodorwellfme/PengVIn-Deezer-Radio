@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -175,17 +176,55 @@ std::string fold(std::string s) {
     return s;
 }
 int saved(const std::string &label) {
-    for (auto noun : {"favorites", "favourites", "my favorites", "my favourites", "favorite tracks",
-                      "favourite tracks"}) {
-        if (label == std::string("add to ") + noun)
+    // Deezer player actions keyed by “Ajouter aux Coups de cœur” and
+    // “Retirer des Coups de cœur”. Several locales use the same English
+    // fallback. Compare both complete labels after the same ASCII fold as
+    // the AT-SPI name. No locale guessing or substring matches.
+    static constexpr struct {
+        std::string_view add, remove;
+    } actions[] = {
+        {"adaugă la piese preferate", "Şterge din piese preferate"},
+        {"add to favorite tracks", "remove from favorite tracks"},
+        {"add to favourite tracks", "remove from favourite tracks"},
+        {"adicionar aos temas favoritos", "remover dos temas favoritos"},
+        {"adicionar às mais queridas", "remover das mais queridas"},
+        {"aggiungi ai brani preferiti", "rimuovi dai brani preferiti"},
+        {"agregar a canciones favoritas", "eliminar de canciones favoritas"},
+        {"ajouter aux coups de cœur", "retirer des coups de cœur"},
+        {"añadir a canciones favoritas", "eliminar de canciones favoritas"},
+        {"dodaj do ♡", "usuń z ulubionych utworów"},
+        {"dodaj med priljubljene skladbe", "odstrani iz priljubljenih skladb"},
+        {"dodaj u omiljene numere", "ukloni iz omiljenih numera"},
+        {"dodaj u omiljene pjesme", "ukloni iz omiljenih pjesama"},
+        {"hozzáadás a kedvenc dalokhoz", "törlés a kedvenc dalokból"},
+        {"lisää suosikkikappaleisiin", "poista suosikkikappaleista"},
+        {"lägg till i Älsklingslåtar", "ta bort från Älsklingslåtar"},
+        {"pridať medzi obľúbené skladby", "odstrániť z obľúbených skladieb"},
+        {"přidat do oblíbených skladeb", "odebrat z oblíbených skladeb"},
+        {"sevdiğim şarkılara ekle", "sevdiğim şarkılardan çıkar"},
+        {"tilføj til favoritnumre", "fjern fra favoritnumre"},
+        {"voeg toe aan je favoriete nummers", "verwijderen uit je favoriete nummers"},
+        {"zu lieblingssongs hinzufügen", "aus lieblingssongs entfernen"},
+        {"Добавить в любимые треки", "Удалить из любимых треков"},
+        {"Добавяне към любими записи", "Премахване от любими записи"},
+        {"Додати до розділу «Улюблені треки»", "Вилучити з улюблених треків"},
+        {"إضافة إلى \"الأغاني المفضلة\"", "إزالة من \"الأغاني المفضلة\""},
+        {"お気に入りに追加", "お気に入りから削除"},
+        // Earlier desktop player versions.
+        {"add to favorites", "remove from favorites"},
+        {"add to favourites", "remove from favourites"},
+        {"add to my favorites", "remove from my favorites"},
+        {"add to my favourites", "remove from my favourites"},
+        {"ajouter aux favoris", "retirer des favoris"},
+        {"ajouter à mes favoris", "retirer de mes favoris"},
+    };
+    for (const auto &action : actions) {
+        if (label == action.add)
             return 0;
-        if (label == std::string("remove from ") + noun)
+        if (label == action.remove)
             return 1;
     }
-    if (label == "ajouter aux favoris" || label == "ajouter à mes favoris")
-        return 0;
-    if (label == "retirer des favoris" || label == "retirer de mes favoris" ||
-        label == "supprimer des favoris")
+    if (label == "supprimer des favoris")
         return 1;
     return -1;
 }

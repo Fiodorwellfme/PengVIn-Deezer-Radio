@@ -6,7 +6,7 @@ A standalone Linux mod that adds Deezer to the vehicle radio wheel. The wheel dr
 
 - PengVIn with native mod ABI 1.4. Tested with PengVIn 0.3.3 and title build 1.0.2.1 on Linux x86-64. The mod checks the title layout at startup.
 - A signed-in Deezer Flatpak (`dev.aunetx.deezer`), a session D-Bus, PipeWire and `curl` for artwork.
-- Favorites use the desktop AT-SPI bus and the signed-in Deezer player bar. The mod calls AT-SPI directly. No Python packages, OAuth tokens or global accessibility setting are needed. It recognizes English and French button labels. If it cannot verify the player, track and button, it skips the action.
+- Favorites use the desktop AT-SPI bus and the signed-in Deezer player bar. The mod calls AT-SPI directly. No Python packages, OAuth tokens or global accessibility setting are needed. It matches the add and remove actions in all 36 verified Deezer player locales, including locales that use the English fallback. If it cannot verify the player, track and button, it skips the action.
 - Enable PengVIn’s Radio Volume mod for the Low, Medium and High wheel settings.
 
 ## Build and install
