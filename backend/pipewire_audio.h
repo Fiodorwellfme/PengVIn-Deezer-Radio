@@ -14,12 +14,10 @@ struct AudioConfig {
     // exterior attenuation, without the former private radio-volume multiplier.
     AudioConfig() {
         spatial.interior=1.f; spatial.exterior=.55f/.65f;
-        // Cabin reference, +1 dB over the original 0.05 RMS calibration.
-        // Apply the shared game slider and receiver gain after normalization.
-        spatial.targetRms=.05610092f;
-        // Allow quiet masters up to +10 dB, with silence gating and peak
-        // protection in the processor. Receiver volume stays independent.
-        spatial.minNormalizationGain=.05f; spatial.maxNormalizationGain=3.16227766f;
+        // A normalized -15 LUFS stream lands near the measured -22 LUFS
+        // cabin reference at Medium. The vehicle and game sliders still
+        // apply independently. Never chase changes within a song.
+        spatial.sourceGain=0.44668359f; // -7 dB
     }
 };
 struct AudioStats {
