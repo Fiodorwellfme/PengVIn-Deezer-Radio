@@ -23,6 +23,7 @@ commit 4ed43c452ed2ca686fdfc320ee54261291de18fc (see vendor/legacy-sdk/LICENSE).
 
 This standalone package includes the PengVIn native mod SDK from
 https://git.pengvin.dev/pengvin/pengvin at commit
-ad7679b936fd80a45eabba36795071a4c41b7489 (MIT, see vendor/pengvin-mod/LICENSE).
+27468297e6b2fd201e41c1b8cb6071a184614af8 with the local native texture API
+from 79cfd21a849b4579719a72c6214f613ed1889d6c (MIT, see vendor/pengvin-mod/LICENSE).
 The SDK manifest has been adapted for standalone builds. Its Rust sources and
-C header are unchanged.
+C header match the local ABI 1.11 host.
