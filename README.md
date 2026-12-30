@@ -33,4 +33,4 @@ With **Deezer Radio** selected, keep the radio menu open.
 
 Hold for **300 ms**. If you remapped radio power, use the key shown in the menu.
 
-[License](LICENSE) · [Credits](NOTICE)
+Based on Cornelius Nubston’s Radio Manager. [License](LICENSE) · [Credits](NOTICE)

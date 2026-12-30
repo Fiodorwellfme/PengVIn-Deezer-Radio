@@ -17,8 +17,8 @@
 #include <mutex>
 #include <thread>
 
-extern "C" bool deezer_portable(bool enabled);
-extern "C" bool deezer_favourite_needs_read(uint64_t serial);
+extern "C" [[gnu::visibility("hidden")]] bool deezer_portable(bool enabled);
+extern "C" [[gnu::visibility("hidden")]] bool deezer_favourite_needs_read(uint64_t serial);
 
 namespace {
 std::atomic<bool> claimed{};

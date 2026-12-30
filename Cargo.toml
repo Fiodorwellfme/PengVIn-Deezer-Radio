@@ -1,6 +1,6 @@
 [package]
 name = "deezer-radio"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -50,3 +50,5 @@ lto = "off"
 incremental = true
 
 [workspace]
+# The vendored SDKs are independent dependencies with their own formatting.
+exclude = ["vendor/legacy-sdk", "vendor/pengvin-mod"]

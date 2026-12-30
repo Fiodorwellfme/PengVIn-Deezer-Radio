@@ -7,7 +7,7 @@
 #include <memory>
 #include <string_view>
 
-extern "C" bool deezer_decode_cover(const unsigned char*, size_t, unsigned char*, size_t);
+extern "C" [[gnu::visibility("hidden")]] bool deezer_decode_cover(const unsigned char*, size_t, unsigned char*, size_t);
 
 namespace radio {
 namespace {

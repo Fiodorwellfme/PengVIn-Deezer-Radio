@@ -1,5 +1,5 @@
 name = "Deezer Radio"
-version = "1.0.0"
+version = "1.0.1"
 author = "Local adaptation of Cornelius Nubston's Radio Manager"
 description = "Play Deezer through the in-game phone and vehicle radio."
 library = "libdeezer_radio.so"

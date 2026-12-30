@@ -30,7 +30,7 @@ use std::{
     thread::JoinHandle,
 };
 // The launcher reads this ELF section without loading the mod.
-const MOD_INFO: &[u8] = br#"{"name":"Deezer Radio","author":"Local adaptation of Cornelius Nubston's Radio Manager","version":"1.0.0","description":"Play Deezer through the in-game phone and vehicle radio."}"#;
+const MOD_INFO: &[u8] = br#"{"name":"Deezer Radio","author":"Local adaptation of Cornelius Nubston's Radio Manager","version":"1.0.1","description":"Play Deezer through the in-game phone and vehicle radio."}"#;
 #[used]
 #[unsafe(link_section = ".pengvin.mod")]
 static MOD_METADATA: [u8; MOD_INFO.len()] = {
