@@ -335,42 +335,56 @@ struct Bus {
         }
         return result;
     }
+    std::deque<Node> playlistHeader(const Node &app) {
+        auto page = locate(app, "page_content");
+        if (!page)
+            return {};
+        auto layout = list(*page);
+        if (layout.empty())
+            return {};
+        // Ordinary playlists wrap the header and track list. Favourite tracks
+        // places those sections directly under page_content.
+        auto id = attribute(layout.front(), "id");
+        if (id == "page_naboo_playlist")
+            layout = list(layout.front());
+        else if (!id.empty())
+            return {};
+        if (layout.empty() || role(layout.front()) != "section")
+            return {};
+        return list(layout.front());
+    }
     std::optional<Node> listen(const Node &app, const Card &card) {
         follow(card.link, card.href);
         while (Clock::now() < deadline && !libraryClosed.load()) {
             std::this_thread::sleep_for(80ms);
-            auto page = locate(app, "page_content");
-            if (!page)
-                continue;
-            auto view = list(*page);
-            if (view.empty() || attribute(view.front(), "id") != "page_naboo_playlist")
-                continue;
-            auto layout = list(view.front());
-            if (layout.empty())
-                continue;
-            auto header = list(layout.front());
-            bool match = false;
-            for (const auto &n : header) {
-                if (role(n) == "heading")
-                    match = name(n) == card.entry.name;
-                if (!match || attribute(n, "class").find("chakra-button__group") == std::string::npos)
-                    continue;
-                auto actions = list(n);
-                if (actions.empty())
-                    continue;
-                auto first = list(actions.front());
-                if (first.size() != 1 || role(first.front()) != "button")
-                    continue;
-                auto label = name(first.front());
-                // The active playlist replaces Listen with a status button.
-                // Its action is not a request to start a new playlist.
-                if (label == "Now playing")
-                    return {};
-                if (label.empty())
-                    continue;
-                if (card.href.find("/en/playlist/") != std::string::npos && label != "Listen")
-                    throw std::runtime_error("Unexpected playlist action");
-                return first.front();
+            try {
+                auto header = playlistHeader(app);
+                bool match = false;
+                for (const auto &n : header) {
+                    if (role(n) == "heading")
+                        match = name(n) == card.entry.name;
+                    if (!match || attribute(n, "class").find("chakra-button__group") == std::string::npos)
+                        continue;
+                    auto actions = list(n);
+                    if (actions.empty())
+                        continue;
+                    auto first = list(actions.front());
+                    if (first.size() != 1 || role(first.front()) != "button")
+                        continue;
+                    auto label = name(first.front());
+                    // The active playlist replaces Listen with a status button.
+                    // Its action is not a request to start a new playlist.
+                    if (label == "Now playing")
+                        return {};
+                    if (label.empty())
+                        continue;
+                    if (card.href.find("/en/playlist/") != std::string::npos && label != "Listen" &&
+                        label != "Resume")
+                        throw std::runtime_error("Unexpected playlist action");
+                    return first.front();
+                }
+            } catch (const PageChanged &) {
+                // Only repeat the observation when Electron replaces the page.
             }
         }
         throw std::runtime_error("Cannot confirm Deezer playlist");
