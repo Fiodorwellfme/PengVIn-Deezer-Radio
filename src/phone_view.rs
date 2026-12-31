@@ -69,7 +69,7 @@ pub struct View {
     pub position: u64,
     pub duration: u64,
     pub status: String,
-    pub volume: Option<crate::phone::Volume>,
+    pub volume: Option<String>,
     pub keyboard: bool,
     pub vendor: ::native::input::PadVendor,
 }
@@ -267,7 +267,6 @@ pub fn render(v: &View) -> Vec<u8> {
         c.round(36 + i as i32 * 6, 56 - h / 2, 4, *h, 2, PURPLE);
     }
     c.text("DEEZER", 92, 31, 24, WHITE, 220);
-    use crate::phone::Volume;
     let (less, more) = if v.keyboard {
         if v.playlists {
             ("", "")
@@ -281,14 +280,10 @@ pub fn render(v: &View) -> Vec<u8> {
             _ => ("LB", "RB"),
         }
     };
-    let level = match v.volume {
-        Some(Volume::Phone(n)) => format!("{n}%"),
-        Some(Volume::Vehicle(label)) => label.to_string(),
-        _ => "—".to_string(),
-    };
+    let level = v.volume.as_deref().unwrap_or("—");
     c.round(261, 32, 215, 48, 24, [33, 31, 46, 255]);
     c.text(less, 279, 42, 14, MUTED, 43);
-    c.text(&level, 337, 41, 15, WHITE, 77);
+    c.text(level, 337, 41, 15, WHITE, 77);
     c.text(more, 429, 42, 14, MUTED, 43);
     c.rect(36, 111, 440, 1, [46, 47, 60, 255]);
     if v.playlists {

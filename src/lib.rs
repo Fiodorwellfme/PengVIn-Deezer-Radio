@@ -327,7 +327,7 @@ fn run_tick(player: bool) {
         let runtime = c.runtime as *mut _;
         let transport = phone::tick(s, &c.title, runtime, state);
         let published = deezer_radio_publish(runtime, &transport) == 0;
-        audio::select(c.title.station, if published { state.flags } else { 0 });
+        audio::select(c.title.station, if published { transport.flags } else { 0 });
         let mut info = Info::default();
         let info = (deezer_radio_info(runtime, &mut info) == 0).then_some(info);
         const REQUIRED: u32 = VALID | SELECTED | POWERED | FOCUSED | WHEEL;

@@ -590,23 +590,14 @@ impl Title {
         }
         Some(signals)
     }
-    // Use the receiver's own volume so the Radio Volume wheel and phone agree.
-    pub fn phone_radio_volume(
-        &self,
-        s: &Services,
-        seated: bool,
-        delta: i8,
-    ) -> Option<&'static str> {
+    // Only the occupied receiver owns the in-car Low/Medium/High control.
+    pub fn phone_radio_volume(&self, s: &Services, delta: i8) -> Option<&'static str> {
         const GET: u64 = 0x93d7_d93c_9651_8e53;
         const SET: u64 = 0x3abe_57d5_95f9_ad3f;
         const LEVELS: [(f32, &str); 3] = [(0.25, "LOW"), (0.75, "MED"), (1.0, "HIGH")];
-        let vehicle = if seated {
-            let ped = self.n(s, 4, &[])?;
-            let v = self.n(s, 6, &[ped[0], ped[1], 0])?;
-            [v[0], v[1]]
-        } else {
-            self.exit.candidate()?
-        };
+        let ped = self.n(s, 4, &[])?;
+        let v = self.n(s, 6, &[ped[0], ped[1], 0])?;
+        let vehicle = [v[0], v[1]];
         if vehicle == [0; 2] || self.n(s, 7, &vehicle)?[0] & 255 == 0 {
             return None;
         }

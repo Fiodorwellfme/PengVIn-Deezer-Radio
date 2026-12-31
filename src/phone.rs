@@ -7,9 +7,11 @@ use crate::{
     phone_view::{self, Row, VISIBLE, View},
     title::Title,
 };
-use ::native::{Host, phone::*};
+use ::native::{Host, LogLevel, phone::*};
 use std::{
     ffi::c_void,
+    fs, io,
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering::*},
@@ -47,9 +49,29 @@ pub fn adjust(step: i8) {
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Volume {
-    Phone(u8),
+    Phone,
     Vehicle(&'static str),
     Unavailable,
+}
+
+// A running car can remain audible on foot. Only the occupied car owns
+// the buttons. Re-read its receiver alongside metadata for wheel changes.
+fn volume_change(
+    previous: Option<Volume>,
+    seated: bool,
+    delta: i8,
+    refresh: bool,
+    receiver: impl FnOnce(i8) -> Option<&'static str>,
+) -> Option<Volume> {
+    if !seated {
+        return (previous != Some(Volume::Phone) || delta != 0).then_some(Volume::Phone);
+    }
+    if delta == 0 && !refresh && matches!(previous, Some(Volume::Vehicle(_) | Volume::Unavailable))
+    {
+        return None;
+    }
+    let level = receiver(delta).map_or(Volume::Unavailable, Volume::Vehicle);
+    (previous != Some(level)).then_some(level)
 }
 
 fn icon() -> Option<Vec<u8>> {
@@ -68,7 +90,7 @@ pub enum Event {
     Close,
     Page(bool),
     Key(u32),
-    Level(Volume),
+    Level(Volume, i8),
     Track(Box<Info>),
     Library(Update),
     Failure,
@@ -228,7 +250,7 @@ fn routed(mut state: State, portable: bool, starting: bool) -> State {
     if open() {
         state.flags |= PHONE
     }
-    if portable && state.flags & (INTERIOR | POWERED) == 0 {
+    if portable && state.flags & INTERIOR == 0 {
         state.flags |= SELECTED | POWERED | PORTABLE
     }
     if starting {
@@ -255,25 +277,18 @@ pub fn tick(s: &Services, title: &Title, runtime: *mut c_void, state: State) -> 
     let ready = state.flags & (SELECTED | POWERED) == SELECTED | POWERED;
     if open() && state.flags & (FOCUSED | PAUSED) == FOCUSED {
         let delta = ADJUST.swap(0, Relaxed);
-        // Refresh alongside metadata, and immediately on a volume press.
-        if delta != 0 || state.timestamp_ns >= NEXT.load(Relaxed) || d.volume.is_none() {
-            let level = if car || ready {
-                title
-                    .phone_radio_volume(s, car, delta)
-                    .map_or(Volume::Unavailable, Volume::Vehicle)
-            } else {
-                Volume::Phone(crate::audio::phone_volume(delta))
-            };
-            if d.volume != Some(level) {
-                d.volume = Some(level);
-                send(Event::Level(level));
-            }
+        let refresh = state.timestamp_ns >= NEXT.load(Relaxed);
+        if let Some(level) = volume_change(d.volume, car, delta, refresh, |step| {
+            title.phone_radio_volume(s, step)
+        }) {
+            d.volume = Some(level);
+            send(Event::Level(level, delta));
         }
     } else {
         d.volume = None;
         ADJUST.store(0, Relaxed);
     }
-    if car || ready {
+    if car {
         d.portable = false
     }
     if d.pending.is_none()
@@ -286,7 +301,7 @@ pub fn tick(s: &Services, title: &Title, runtime: *mut c_void, state: State) -> 
             if start && !ready && car && title.tune(s, state.flags).is_none() {
                 send(Event::Failure)
             } else {
-                if start && !ready && !car {
+                if start && !car {
                     d.portable = true
                 }
                 d.pending = Some((action, state.timestamp_ns));
@@ -370,6 +385,58 @@ fn track(v: &mut View, i: &Info, revision: &mut u64) {
     }
     v.keyboard = KEYBOARD.load(Acquire);
 }
+// The phone worker owns this preference. The mixer only reads the atomic
+// gain, and changing a vehicle receiver never writes the phone setting.
+fn load_percent(path: &Path) -> io::Result<u8> {
+    match fs::read_to_string(path) {
+        Ok(value) => value
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|n| *n <= 100 && n.is_multiple_of(10))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(100),
+        Err(e) => Err(e),
+    }
+}
+
+fn save_percent(path: &Path, percent: u8) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = writeln!(file, "{percent}").and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+impl Volume {
+    fn apply(
+        self,
+        delta: i8,
+        percent: &mut u8,
+        path: &Path,
+        warn: impl FnOnce(io::Error),
+    ) -> Option<String> {
+        match self {
+            Self::Phone => {
+                let next = percent.saturating_add_signed(delta * 10).min(100);
+                if next != *percent {
+                    *percent = next;
+                    crate::audio::set_phone_volume(next);
+                    if let Err(e) = save_percent(path, next) {
+                        warn(e);
+                    }
+                }
+                Some(format!("{percent}%"))
+            }
+            Self::Vehicle(label) => Some(label.to_owned()),
+            Self::Unavailable => None,
+        }
+    }
+}
+
 fn screen(
     host: Host,
     id: u32,
@@ -378,6 +445,15 @@ fn screen(
     jobs: Sender<Job>,
     images: Sender<Vec<String>>,
 ) {
+    let path = Path::new(host.data_dir()).join("phone-volume");
+    let mut percent = load_percent(&path).unwrap_or_else(|e| {
+        host.log(
+            LogLevel::Warn,
+            &format!("Deezer: cannot load phone volume: {e}"),
+        );
+        100
+    });
+    crate::audio::set_phone_volume(percent);
     let mut v = View {
         control: 1,
         title: "Connecting…".into(),
@@ -456,8 +532,13 @@ fn screen(
                     refresh = old != v.first;
                 }
             }
-            Event::Level(level) => {
-                v.volume = Some(level);
+            Event::Level(level, delta) => {
+                v.volume = level.apply(delta, &mut percent, &path, |e| {
+                    host.log(
+                        LogLevel::Warn,
+                        &format!("Deezer: cannot save phone volume: {e}"),
+                    );
+                });
                 v.vendor = host.input().pad_vendor(0);
                 v.keyboard = KEYBOARD.load(Acquire);
             }
@@ -640,12 +721,72 @@ mod tests {
         );
     }
     #[test]
+    fn phone_level_survives_receiver_changes_and_restart() {
+        let path = std::env::temp_dir().join(format!("deezer-phone-volume-{}", std::process::id()));
+        let mut percent = load_percent(&path).unwrap();
+        assert_eq!(percent, 100);
+        let fail = |e| panic!("saving phone volume failed: {e}");
+        let no_receiver = |_| panic!("phone must not read or write a vehicle");
+        let phone = volume_change(None, false, -9, false, no_receiver).unwrap();
+        assert_eq!(
+            phone.apply(-9, &mut percent, &path, fail).as_deref(),
+            Some("10%")
+        );
+        assert_eq!(crate::audio::phone_gain(), 0.1);
+        let mut previous = Some(phone);
+        for (step, label) in [(0, "MED"), (1, "HIGH"), (-1, "MED"), (-1, "LOW")] {
+            let level = volume_change(previous, true, step, false, |delta| {
+                assert_eq!(delta, step);
+                Some(label)
+            })
+            .unwrap();
+            assert_eq!(
+                level.apply(step, &mut percent, &path, fail).as_deref(),
+                Some(label)
+            );
+            assert_eq!(crate::audio::phone_gain(), 0.1);
+            previous = Some(level);
+        }
+        let foot = volume_change(previous, false, 0, false, no_receiver).unwrap();
+        assert_eq!(
+            foot.apply(0, &mut percent, &path, fail).as_deref(),
+            Some("10%")
+        );
+        assert_eq!(volume_change(Some(foot), false, 0, true, no_receiver), None);
+        assert_eq!(load_percent(&path).unwrap(), 10);
+        for (step, expected) in [(-2, 0), (10, 100)] {
+            let level = volume_change(Some(foot), false, step, false, no_receiver).unwrap();
+            assert_eq!(
+                level.apply(step, &mut percent, &path, fail),
+                Some(format!("{expected}%"))
+            );
+            assert_eq!(load_percent(&path).unwrap(), expected);
+        }
+        fs::write(&path, "120").unwrap();
+        assert_eq!(
+            load_percent(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn outside_car_remains_a_vehicle_source_until_phone_playback() {
+        let outside = State {
+            flags: VALID | FOCUSED | POWERED | SELECTED,
+            ..Default::default()
+        };
+        assert_eq!(routed(outside, false, false).flags & !PHONE, outside.flags);
+        assert_eq!(
+            routed(outside, true, false).flags & !PHONE,
+            outside.flags | PORTABLE
+        );
+    }
+    #[test]
     fn phone_audio_never_competes_with_the_vehicle() {
         for car in [
             INTERIOR,
             INTERIOR | SELECTED | POWERED,
             INTERIOR | RECEIVER_OFF,
-            SELECTED | POWERED,
         ] {
             let s = State {
                 flags: VALID | car,

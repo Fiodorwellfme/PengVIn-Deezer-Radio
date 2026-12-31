@@ -3,7 +3,7 @@
 //! Neither audio thread waits on the other or calls into desktop services.
 use crate::Services;
 use crate::{
-    backend::{PAUSED, POWERED, SELECTED, VALID},
+    backend::{PAUSED, PORTABLE as PHONE_ROUTE, POWERED, SELECTED, VALID},
     native::host,
 };
 use std::{
@@ -34,13 +34,12 @@ static PORTABLE: OnceLock<Mutex<Option<Portable>>> = OnceLock::new();
 // This stream goes straight to the host's clamped output, bypassing RadioDSP.
 // Preserve unity headroom even with the Deezer desktop volume at maximum.
 static PHONE_PERCENT: AtomicU8 = AtomicU8::new(100);
-pub fn phone_volume(delta: i8) -> u8 {
-    let volume = PHONE_PERCENT
-        .load(Relaxed)
-        .saturating_add_signed(delta * 10)
-        .min(100);
-    PHONE_PERCENT.store(volume, Relaxed);
-    volume
+pub fn set_phone_volume(percent: u8) {
+    PHONE_PERCENT.store(percent, Relaxed);
+}
+
+pub(crate) fn phone_gain() -> f32 {
+    f32::from(PHONE_PERCENT.load(Relaxed)) / 100.
 }
 
 struct Portable {
@@ -83,7 +82,7 @@ pub extern "C" fn deezer_portable(enabled: bool) -> bool {
             return false;
         }
         *guard = Some(Portable {
-            gain: f32::from(PHONE_PERCENT.load(Relaxed)) / 100.,
+            gain: phone_gain(),
             primed: false,
             services,
             handle,
@@ -114,7 +113,7 @@ fn portable_write(data: &[u8]) -> usize {
         return 0;
     }
     let samples = &mut stream.samples[..data.len() / 2];
-    let target = f32::from(PHONE_PERCENT.load(Relaxed)) / 100.;
+    let target = phone_gain();
     phone_pcm(data, samples, stream.gain, target);
     stream.gain = target;
     let audio = stream.services.audio();
@@ -258,7 +257,8 @@ impl Feed {
     }
 }
 pub fn select(station: usize, flags: u32) {
-    let active = flags & (VALID | SELECTED | POWERED | PAUSED) == VALID | SELECTED | POWERED;
+    let active =
+        flags & (VALID | SELECTED | POWERED | PAUSED | PHONE_ROUTE) == VALID | SELECTED | POWERED;
     let next = if active { station as u64 } else { 0 };
     if STATION.swap(next, AcqRel) != next {
         PCM.clear()
@@ -357,16 +357,7 @@ mod tests {
         }
     }
     #[test]
-    fn phone_level_is_bounded_and_ramps_in_stereo() {
-        assert_eq!(phone_volume(1), 100);
-        for _ in 0..11 {
-            phone_volume(-1);
-        }
-        assert_eq!(phone_volume(0), 0);
-        for _ in 0..10 {
-            phone_volume(1);
-        }
-        assert_eq!(phone_volume(0), 100);
+    fn phone_level_ramps_in_stereo() {
         let mut out = [0.; 8];
         phone_pcm(
             [16384i16; 8].map(i16::to_ne_bytes).as_flattened(),
@@ -420,7 +411,13 @@ mod tests {
         let signal = [123i16; 2 * FRAMES];
         let capture = || unsafe { write(std::ptr::null_mut(), signal.as_ptr(), signal.len()) };
         let mut out = [[0.; FRAMES]; 2];
-        for flags in [on & !SELECTED, on & !POWERED, on | PAUSED, 0] {
+        for flags in [
+            on & !SELECTED,
+            on & !POWERED,
+            on | PAUSED,
+            on | PHONE_ROUTE,
+            0,
+        ] {
             select(1, on);
             let epoch = PCM.epoch.load(Acquire);
             assert_eq!(capture(), signal.len());

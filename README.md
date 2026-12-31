@@ -11,7 +11,7 @@ Play Deezer through the vehicle radio or the in-game phone. Browse playlists, ch
 
 ## Phone
 
-Open **Deezer** and select a playlist to start playback. Closing the phone keeps the music playing.
+Open **Deezer** and select a playlist to start playback. Closing the phone keeps the music playing. On foot, the phone remembers its volume percentage across game restarts. In a car, the buttons control the vehicle’s Low, Medium or High setting.
 
 | Action | Xbox | PlayStation | Keyboard |
 | --- | --- | --- | --- |
