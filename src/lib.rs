@@ -32,7 +32,7 @@ use std::{
 // The launcher reads this ELF section without loading the mod.
 // The packaged manifest carries the full setup instructions. The ELF fallback
 // is limited to 320 characters without line breaks.
-const MOD_INFO: &[u8] = br#"{"name":"Deezer Radio","author":"Fiodorwellfme","version":"1.0.0","description":"Play Deezer through the car radio, in car menu X/Square for previous song and B/Circle for next song. Hold A to add/remove a song from your favorites. Use the phone app to use your playlists. See the release for dependency installation commands. Install the Deezer Flatpak and sign in."}"#;
+const MOD_INFO: &[u8] = br#"{"name":"Deezer Radio","author":"Fiodorwellfme","version":"1.0.1","description":"Play Deezer through the car radio, in car menu X/Square for previous song and B/Circle for next song. Hold A to add/remove a song from your favorites. Use the phone app to use your playlists. See the release for dependency installation commands. Install the Deezer Flatpak and sign in."}"#;
 #[used]
 #[unsafe(link_section = ".pengvin.mod")]
 static MOD_METADATA: [u8; MOD_INFO.len()] = {

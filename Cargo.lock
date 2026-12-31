@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "deezer-radio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cc",
  "deezer-radio-legacy-sdk",
