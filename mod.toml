@@ -1,7 +1,7 @@
 name = "Deezer Radio"
-version = "1.0.2"
+version = "1.0.0"
 author = "Fiodorwellfme"
-description = "Play Deezer through the car radio, in car menu X/Square for previous song and B/Circle for next song.\nHold A to add/remove a song from your favorites.\nUse the phone app to use your playlists."
+description = "Play Deezer through the car radio, in car menu X/Square for previous song and B/Circle for next song.\nHold A to add/remove a song from your favorites.\nUse the phone app to use your playlists.\n\nFedora — paste this into Konsole to install the dependencies\nsudo dnf install -y flatpak dbus dbus-libs pipewire pipewire-libs wireplumber at-spi2-core curl libcurl libgcc cairo pango glib2\n\nOn other distributions, install the equivalent packages with your package manager.\n\nIf the Deezer Flatpak is missing, run these two commands\nflatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo\nflatpak install --user -y flathub dev.aunetx.deezer\n\nOpen Deezer and sign in before playing."
 library = "libdeezer_radio.so"
 abi = "1.11"
 network = true
